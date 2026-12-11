@@ -177,6 +177,27 @@ searches have no place, so set the campaign's country code to 91 for Indian hash
 - **What's working.** A table on the Outreach page: for each template, channel and campaign -- contacted,
   replied, interested, replied after a follow-up, bounced, opted out and won, with rates.
 
+## Running an A/B test between two campaigns
+
+- **Lead fields:** job title, employees, annual revenue and certifications are real fields. Apollo-style
+  files (`Title`, `# Employees`, `Annual Revenue`) map to them on import ("11-50" is read as 50, "$5.2M"
+  as 5,200,000), All leads filters by company size and revenue (leads with no figure are kept), and
+  Judge fit sees them.
+- **Send from:** on a campaign's page, tick the mailboxes it sends from. None ticked = any inbox, as
+  before. A pinned campaign never borrows another campaign's mailbox; when its own are full, an
+  all-campaigns run skips its leads and carries on with the others.
+- **One daily plan per campaign:** start a daily plan with a campaign chosen on Outreach; each campaign
+  keeps its own, and each has its own Stop. The daily limit rises to what all running plans need
+  together. `DELETE /api/send-plan` with no campaign stops every plan.
+- **Calls:** in the lead panel, **Call booked** (with the time), **Held**, **No-show**, **Cancelled**.
+  Booked or held moves a new / contacted / replied lead to qualified; it never moves one backwards.
+- **Test card (Dashboard):** pick two campaigns; each shows delivered (sent minus bounced) against 400,
+  bounce / reply / positive rates, calls booked, booked per 400 delivered, and a verdict: stop at over 3%
+  bounces, "running" under 400 delivered, "fix deliverability" under 1% replies, "change one thing" under
+  2 calls, "stop this segment" at 800 delivered with under 2 calls, otherwise "working".
+- **Bounce stop per campaign:** for a campaign pinned to its own mailboxes only its own bounces count;
+  campaigns that share mailboxes keep the account-wide check.
+
 ## Phase 3: accounts, teams and plans
 
 - **Connect Gmail with one button.** Settings > Connections > Email sending > **Connect Gmail** (and
@@ -250,7 +271,7 @@ change with `DEFAULT_COUNTRY_CODE`); social profiles as full URLs; one stage lis
 - The scraper keeps each listing's URL (`yelp_url`, `google_maps_url`) and decodes Yelp/Instagram redirect links to real websites.
 - **Scrapes save as they go.** Each listing is stored the moment it's read, so a restart, an error or pressing Stop never loses what was already found. A listing that's already in your leads isn't opened again, so running the same search after an interruption carries on where it stopped.
 - **Large runs (100+ listings):** the results list is read in one call per scroll, images aren't downloaded, listing pages reuse tabs that are recycled every 20 listings, and the run logs and watches its own memory use. With "only keep businesses with no website" on, a Google Maps result whose card already shows a Website button is skipped without opening its page. Google itself lists at most roughly 120 results per search; for more, vary the search term or the town.
-- **Scraper speed settings** (optional environment variables, see `.env.example`): `SCRAPER_SCROLL_DELAY_MIN/MAX`, `SCRAPER_DETAIL_DELAY_MIN/MAX`, `SCRAPER_DETAIL_TABS` (1-4, default 1; 2+ is faster but needs a server with 1 GB or more), `SCRAPER_MEMORY_LIMIT_MB` (the server's memory; the scraper backs off at 85% of it -- it stops growing the results list, reopens tabs, or ends the run with everything saved -- instead of the server being killed and restarted; defaults to the container's limit, or 512 on Render; 0 turns it off), `SCRAPER_RECYCLE_EVERY`, `SCRAPER_BLOCK_MEDIA`. Lower delays and more tabs are faster but raise the odds of a CAPTCHA.
+- **Scraper speed settings** (optional environment variables, see `.env.example`): `SCRAPER_SCROLL_DELAY_MIN/MAX`, `SCRAPER_DETAIL_DELAY_MIN/MAX`, `SCRAPER_DETAIL_TABS` (1-4; by default it follows the memory: 1 tab on a 512 MB server, 2 from 1 GB, 4 from 2 GB, 3 on a computer with no limit), `SCRAPER_MEMORY_LIMIT_MB` (the server's memory; the scraper backs off at 85% of it -- it stops growing the results list, reopens tabs, or ends the run with everything saved -- instead of the server being killed and restarted; defaults to the container's limit, or 512 on Render; 0 turns it off), `SCRAPER_RECYCLE_EVERY`, `SCRAPER_BLOCK_MEDIA`. Lower delays and more tabs are faster but raise the odds of a CAPTCHA.
 - **Name columns are detected automatically on import:** any "<something> name" header (Clinic Name, Shop Name, Name of Practice, ClinicName) or a bare Clinic / Practice / Shop / Restaurant column becomes the business name; First Name / Owner Name / Doctor Name become the contact. Leads an older import left as "(no name)" are repaired automatically from their notes the next time the app opens that account's database. The import result (and a pop-up) says how many rows ended up without a name.
 - **Placeholders are filled before anything is sent:** `{name}`, `{business_name}`, `{{Clinic Name}}`, `[Business Name]`, `<<company>>`, plus `{first_name}`, `{city}`, `{state}`, `{location}`, `{trade}`. If a lead has nothing to put in a placeholder, the email (or Copy & open) is refused with a message naming it, rather than sent half-filled.
 - **Several searches in one run:** put several search terms and/or several places in the Find leads boxes, separated by a semicolon (`AC repair; furnace repair` and `Garland, TX; Mesquite, TX`). Every term is searched in every place, one after another, up to "listings to check" each, with a fresh browser per search -- so a small server that can't hold one 100-listing search can still work through many 30-40 listing ones. At most 40 searches per run. One search failing doesn't stop the rest; a CAPTCHA does. Recurring scrapes work the same way.

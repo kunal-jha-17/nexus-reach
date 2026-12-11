@@ -171,6 +171,10 @@ def ensure():
                              ("workspace_id", "INTEGER"), ("role", "TEXT DEFAULT ''"), ("plan", "TEXT DEFAULT ''")):
                 if col not in cols:
                     c.execute(f"ALTER TABLE users ADD COLUMN {col} {ddl}")
+            c.execute("""CREATE TABLE IF NOT EXISTS api_keys (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, name TEXT DEFAULT '',
+                hint TEXT DEFAULT '', key_hash TEXT UNIQUE, created_at TEXT, last_used_at TEXT,
+                revoked_at TEXT, revoked_why TEXT DEFAULT '')""")
             c.execute("""CREATE TABLE IF NOT EXISTS invites (
                 token TEXT PRIMARY KEY, workspace_id INTEGER, email TEXT, role TEXT,
                 invited_by INTEGER, created_at TEXT, expires_at TEXT, used_at TEXT)""")
@@ -410,6 +414,7 @@ def delete_user(user_id):
         n = c.execute("DELETE FROM users WHERE id = ?", (user_id,)).rowcount
         c.execute("UPDATE users SET workspace_id = NULL, role = '' WHERE workspace_id = ?", (user_id,))
         c.execute("DELETE FROM invites WHERE workspace_id = ?", (user_id,))
+        c.execute("DELETE FROM api_keys WHERE user_id = ?", (user_id,))
     base = db_path_for(user_id)
     for suffix in ("", "-wal", "-shm"):
         try:
@@ -574,6 +579,7 @@ def reset_password(token, new):
             raise ValueError("That reset link has already been used or isn't valid. Ask for a new one.")
         check_password(new, row["email"])
         c.execute("UPDATE users SET password_hash = ? WHERE id = ?", (generate_password_hash(new, method=PW_METHOD), uid))
+        _revoke_all_keys(c, uid, "password reset")
     return get_user(uid)
 
 
@@ -629,6 +635,7 @@ def disable_totp(user_id, password):
         if not row or not check_password_hash(row["password_hash"], password or ""):
             raise ValueError("Your password isn't right.")
         c.execute("UPDATE users SET totp_enc = '', totp_backup = '' WHERE id = ?", (user_id,))
+        _revoke_all_keys(c, user_id, "two-step sign-in turned off")
 
 
 def check_second_factor(user_id, code):
@@ -766,3 +773,110 @@ def set_plan(user_id, plan):
     with _conn() as c:
         if not c.execute("UPDATE users SET plan = ? WHERE id = ?", (plan, user_id)).rowcount:
             raise ValueError("No such user.")
+
+
+# ------------------------------------------------------------------- API keys (for Artemis)
+# A key lets Kunal's assistant (Artemis) call the existing /api/* operating routes as him. Only
+# when the server sets ARTEMIS_API_ENABLED=true; only the admin can have keys; making or revoking
+# one needs the password plus a two-step code. The key is shown once; only its SHA-256 is kept.
+# Keys stop working the moment they're revoked, and all of them are revoked when two-step sign-in
+# is turned off, the password is reset, or the person stops being the admin.
+KEY_PREFIX = "nrk_"
+_KEY_TOUCH_SECONDS = 60          # write "last used" at most once a minute per key
+
+
+def artemis_api_enabled():
+    return str(config._server_env("ARTEMIS_API_ENABLED") or "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def _key_hash(raw):
+    return hashlib.sha256(str(raw or "").encode()).hexdigest()
+
+
+def _revoke_all_keys(c, user_id, why):
+    c.execute("UPDATE api_keys SET revoked_at = ?, revoked_why = ? WHERE user_id = ? AND revoked_at IS NULL",
+              (schema.now_iso(), why, user_id))
+
+
+def _key_owner_ok(user):
+    """Keys belong to the admin's own account and own workspace, with two-step sign-in on."""
+    return bool(user and user["is_admin"] and user["totp"] and (user.get("workspace_id") or user["id"]) == user["id"])
+
+
+def _confirm_identity(user_id, password, code):
+    with _conn() as c:
+        row = c.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
+    if not row or not check_password_hash(row["password_hash"], password or ""):
+        raise ValueError("Your password isn't right.")
+    user = _ctx_user(row)
+    if not user["is_admin"]:
+        raise ValueError("Only the admin can manage API keys.")
+    if not user["totp"]:
+        raise ValueError("Turn on two-step sign-in first (Settings > Account); API keys need it.")
+    if not str(code or "").strip() or not check_second_factor(user_id, code):
+        raise ValueError("That two-step code isn't right.")
+    if not _key_owner_ok(user):
+        raise ValueError("API keys work only in your own workspace.")
+    return user
+
+
+def list_api_keys(user_id):
+    with _conn() as c:
+        rows = c.execute("SELECT id, name, hint, created_at, last_used_at, revoked_at FROM api_keys "
+                         "WHERE user_id = ? ORDER BY id DESC", (user_id,)).fetchall()
+    return [dict(r) for r in rows]
+
+
+def create_api_key(user_id, password, code, name=""):
+    """Returns (key row, the key itself -- shown once, never stored)."""
+    _confirm_identity(user_id, password, code)
+    raw = KEY_PREFIX + pysecrets.token_urlsafe(32)
+    name = re.sub(r"\s+", " ", str(name or "")).strip()[:60] or "Artemis"
+    now = schema.now_iso()
+    with _conn() as c:
+        cur = c.execute("INSERT INTO api_keys(user_id, name, hint, key_hash, created_at) VALUES (?,?,?,?,?)",
+                        (user_id, name, raw[-4:], _key_hash(raw), now))
+        row = c.execute("SELECT id, name, hint, created_at, last_used_at, revoked_at FROM api_keys WHERE id = ?",
+                        (cur.lastrowid,)).fetchone()
+    return dict(row), raw
+
+
+def revoke_api_key(user_id, key_id, password, code):
+    _confirm_identity(user_id, password, code)
+    with _conn() as c:
+        n = c.execute("UPDATE api_keys SET revoked_at = ?, revoked_why = 'revoked' WHERE id = ? AND user_id = ? "
+                      "AND revoked_at IS NULL", (schema.now_iso(), key_id, user_id)).rowcount
+    if not n:
+        raise ValueError("No such key (or it's already revoked).")
+    return True
+
+
+def user_for_key(raw):
+    """(user, key id) for a valid, unrevoked key whose owner may still hold keys -- else (None, None).
+    If the owner no longer qualifies (not admin, two-step off, in someone else's workspace), every
+    key of theirs is revoked on the spot."""
+    raw = str(raw or "").strip()
+    if not raw.startswith(KEY_PREFIX) or len(raw) > 200:
+        return None, None
+    with _conn() as c:
+        k = c.execute("SELECT id, user_id, last_used_at FROM api_keys WHERE key_hash = ? AND revoked_at IS NULL",
+                      (_key_hash(raw),)).fetchone()
+        if not k:
+            return None, None
+        row = c.execute("SELECT * FROM users WHERE id = ?", (k["user_id"],)).fetchone()
+        user = _ctx_user(row) if row else None
+        if not _key_owner_ok(user):
+            _revoke_all_keys(c, k["user_id"], "owner no longer qualifies")
+            return None, None
+        now = time.time()
+        last = k["last_used_at"]
+        stale = True
+        if last:
+            try:
+                from datetime import datetime
+                stale = now - datetime.fromisoformat(last).timestamp() >= _KEY_TOUCH_SECONDS
+            except ValueError:
+                stale = True
+        if stale:
+            c.execute("UPDATE api_keys SET last_used_at = ? WHERE id = ?", (schema.now_iso(), k["id"]))
+    return user, k["id"]

@@ -47,6 +47,14 @@ class SendError(Exception):
         self.code = code
 
 
+class CampaignFull(SendError):
+    """A campaign pinned to its own inboxes can't send more today; other campaigns still can."""
+
+    def __init__(self, message, campaign):
+        super().__init__(message, 429)
+        self.campaign = campaign
+
+
 # --------------------------------------------------------------- templates
 
 def _family(ch):
@@ -268,13 +276,16 @@ def inbox_capacity(settings=None):
     return out
 
 
-def total_daily_limit(settings=None):
+def total_daily_limit(settings=None, allowed=None):
     """Today's limit across every inbox (just the main one's when there are no extras), never more
-    than the account's plan allows."""
+    than the account's plan allows. `allowed`: only these inboxes (a campaign's own)."""
     import plans
     settings = settings or db.get_settings()
     caps = inbox_capacity(settings)
-    if not caps or (len(caps) == 1 and caps[0][0] is None):
+    if allowed:
+        caps = [c for c in caps if (c[0]["id"] if c[0] else "main") in allowed]
+        total = sum(c for _, c, _ in caps)
+    elif not caps or (len(caps) == 1 and caps[0][0] is None):
         total = effective_daily_limit(settings)
     else:
         total = sum(c for _, c, _ in caps)
@@ -282,10 +293,13 @@ def total_daily_limit(settings=None):
     return min(total, plan_cap) if plan_cap is not None else total
 
 
-def pick_inbox(settings, inbox_id=None):
+def pick_inbox(settings, inbox_id=None, allowed=None):
     """The inbox the next email goes from: the one with the most room left today (as a share of its
-    limit), or the given one (a follow-up stays in its thread). Returns (inbox or None, ok)."""
+    limit), or the given one (a follow-up stays in its thread). `allowed` (a campaign's own inboxes)
+    limits the choice; empty means any inbox. Returns (inbox or None, ok)."""
     caps = inbox_capacity(settings)
+    if allowed:
+        caps = [c for c in caps if (c[0]["id"] if c[0] else "main") in allowed]
     if inbox_id is not None:
         for ib, cap, sent in caps:
             if (ib["id"] if ib else "main") == inbox_id:
@@ -384,26 +398,33 @@ def send_delay(settings, sent_today=None):
     return max(1, min(3600, int(seconds_left / remaining)))
 
 
-def bounce_rate(days=7):
-    """(bounced, sent) over the last `days` days."""
+def bounce_rate(days=7, campaign=""):
+    """(bounced, sent) over the last `days` days -- for one campaign's leads when given."""
     since = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat(timespec="seconds")
+    scope, args = "", ()
+    if campaign:
+        scope, args = " AND lead_id IN (SELECT id FROM leads WHERE campaign = ?)", (campaign,)
     with db.get_conn() as conn:
-        sent = conn.execute("SELECT COUNT(*) FROM events WHERE kind IN ('email_sent','followup_sent') AND created_at >= ?",
-                            (since,)).fetchone()[0]
-        bounced = conn.execute("SELECT COUNT(*) FROM events WHERE kind = 'bounced' AND created_at >= ?",
-                               (since,)).fetchone()[0]
+        sent = conn.execute("SELECT COUNT(*) FROM events WHERE kind IN ('email_sent','followup_sent') AND created_at >= ?"
+                            + scope, (since, *args)).fetchone()[0]
+        bounced = conn.execute("SELECT COUNT(*) FROM events WHERE kind = 'bounced' AND created_at >= ?" + scope,
+                               (since, *args)).fetchone()[0]
     return bounced, sent
 
 
-def too_many_bounces(settings):
+def too_many_bounces(settings, campaign=""):
     """A reason to stop sending, or ''. Over ~5% bounces tells inbox providers the list is bad --
-    carrying on gets the sending domain blocked (and an SES/SendGrid account suspended)."""
+    carrying on gets the sending domain blocked (and an SES/SendGrid account suspended).
+    For a campaign that sends from its own pinned inboxes, only that campaign's bounces count (a bad
+    list there can't hurt the other campaigns' mailboxes); otherwise every email counts, as before."""
     limit = float(settings.get("max_bounce_rate", 5) or 0)
     if limit <= 0:
         return ""
-    bounced, sent = bounce_rate()
+    own = bool(campaign and ((db.get_campaign(campaign) or {}).get("inbox_ids")))
+    bounced, sent = bounce_rate(campaign=campaign if own else "")
     if sent >= 40 and bounced / sent * 100 > limit:
-        return (f"Paused: {bounced} of the last {sent} emails bounced ({bounced / sent:.0%}), above your "
+        who = f"{campaign}: " if own else ""
+        return (f"{who}Paused: {bounced} of the last {sent} emails bounced ({bounced / sent:.0%}), above your "
                 f"{limit:g}% limit. Clean the list (remove failed addresses) before sending more -- a high "
                 "bounce rate gets your sending domain blocked. Change the limit under Settings > Sending.")
     return ""
@@ -469,6 +490,7 @@ def email_status(settings=None):
         "bounces_7d": dict(zip(("bounced", "sent"), bounce_rate())),
         "unsubscribe_link": bool(public_url()),
         "plan": send_plan_status(settings),
+        "plans": send_plans_status(settings),
     }
 
 
@@ -844,8 +866,17 @@ def send_lead_email(lead_id, force=False):
             raise SendError(f"Skipped: {lead['email']} was already emailed (lead '{twin['business_name']}'), "
                             "e.g. another branch sharing one inbox.", 409)
     _require_deliverable(lead)
-    ib, ok = pick_inbox(settings)
+    camp = db.get_campaign(lead["campaign"]) if lead.get("campaign") else None
+    allowed = (camp or {}).get("inbox_ids") or None
+    ib, ok = pick_inbox(settings, allowed=allowed)
     if not ok:
+        if allowed:
+            usable = {(c[0]["id"] if c[0] else "main") for c in inbox_capacity(settings)}
+            why = ("This campaign's inboxes have reached today's limit -- the rest go out tomorrow."
+                   if usable & set(allowed) else
+                   "None of the inboxes this campaign sends from can send right now -- pick them again on the "
+                   "campaign page (Send from).")
+            raise CampaignFull(why, lead["campaign"])
         raise SendError("Every sending inbox has reached its limit for today -- the rest go out tomorrow.", 429)
     with inboxes.using(ib):
         return _send_first_email(lead_id, lead, settings)
@@ -1536,9 +1567,39 @@ def _local_day(settings, now=None):
     return (now or datetime.now(timezone.utc)).astimezone(db.local_zone(settings)).date()
 
 
+def _plans(settings):
+    """Every daily plan, keyed by campaign ("" = all campaigns). Reads the older single `send_plan`
+    too, so a plan saved before plans became per-campaign keeps running."""
+    plans = {k: dict(v) for k, v in (settings.get("send_plans") or {}).items() if isinstance(v, dict)}
+    old = settings.get("send_plan") or {}
+    if old and old.get("campaign", "") not in plans:
+        plans[old.get("campaign", "")] = dict(old)
+    return plans
+
+
+def _save_plans(plans, current=None):
+    """Save every plan; `send_plan` keeps a copy of the plan last changed (the Outreach page's own)."""
+    settings = db.get_settings()
+    mirror = settings.get("send_plan") or {}
+    key = current if current is not None else mirror.get("campaign", "")
+    changes = {"send_plans": plans}
+    if key in plans:
+        changes["send_plan"] = plans[key]
+    db.set_settings(changes)
+
+
+def daily_plan_total(plans, settings=None):
+    """Emails a day all running plans together ask for (finished ones don't count)."""
+    settings = settings or db.get_settings()
+    today = _local_day(settings).isoformat()
+    return sum(int(p.get("count") or 0) for p in plans.values()
+               if p.get("active") and today <= p.get("until_day", ""))
+
+
 def make_send_plan(count, mode="once", days=1, campaign="", only_fit=False):
     """What to send: `count` emails, once now -- or every day for `days` days (today included).
-    A daily plan raises the account's daily limit to `count` if it was lower; the warm-up still
+    Each campaign has its own daily plan; a new one for the same campaign replaces it. The daily
+    limit is raised to what all running plans need together if it was lower; the warm-up still
     applies. Returns the plan saved (daily) or the run's parameters (once)."""
     try:
         count = int(count)
@@ -1562,18 +1623,37 @@ def make_send_plan(count, mode="once", days=1, campaign="", only_fit=False):
     plan = {"count": count, "days": days, "campaign": campaign or "", "only_fit": bool(only_fit),
             "start_day": today.isoformat(), "until_day": (today + timedelta(days=days - 1)).isoformat(),
             "last_day": "", "runs": 0, "active": True}
-    changes = {"send_plan": plan}
-    if int(settings["email_daily_limit"]) < count:
-        changes["email_daily_limit"] = count
-    db.set_settings(changes)
-    return {"mode": "daily", "plan": plan, "raised_limit": "email_daily_limit" in changes}
+    plans = _plans(settings)
+    plans[campaign or ""] = plan
+    need = daily_plan_total(plans, settings)
+    raised = int(settings["email_daily_limit"]) < need
+    _save_plans(plans, campaign or "")
+    if raised:
+        db.set_settings({"email_daily_limit": need})
+    return {"mode": "daily", "plan": plan, "raised_limit": raised}
 
 
-def stop_send_plan():
-    plan = dict(db.get_settings().get("send_plan") or {})
-    if plan:
+def stop_send_plan(campaign=None):
+    """Stop one campaign's daily plan, or every plan when campaign is None (the stop-everything
+    button). Returns the plan stopped (the Outreach page's own one when all were stopped)."""
+    settings = db.get_settings()
+    plans = _plans(settings)
+    keys = list(plans) if campaign is None else [campaign] if campaign in plans else []
+    for k in keys:
+        plans[k]["active"] = False
+    if keys:
+        _save_plans(plans, None if campaign is None else campaign)
+    if campaign is None:
+        return dict(db.get_settings().get("send_plan") or {})
+    return plans.get(campaign, {})
+
+
+def _plan_view(plan, today):
+    plan = dict(plan)
+    if plan.get("active") and today > plan.get("until_day", ""):
         plan["active"] = False
-        db.set_settings({"send_plan": plan})
+        plan["finished"] = True
+    plan["ran_today"] = plan.get("last_day") == today
     return plan
 
 
@@ -1583,40 +1663,45 @@ def send_plan_status(settings=None):
     plan = dict(settings.get("send_plan") or {})
     if not plan:
         return {}
+    return _plan_view(plan, _local_day(settings).isoformat())
+
+
+def send_plans_status(settings=None):
+    """{campaign: status} for every daily plan."""
+    settings = settings or db.get_settings()
     today = _local_day(settings).isoformat()
-    if plan.get("active") and today > plan.get("until_day", ""):
-        plan["active"] = False
-        plan["finished"] = True
-    plan["ran_today"] = plan.get("last_day") == today
-    return plan
+    return {k: _plan_view(v, today) for k, v in _plans(settings).items()}
 
 
 def daily_send_due(settings=None, now=None):
-    """The send-run parameters for today's share of the daily plan, or None. Marks the day as done,
-    so a plan runs at most once a day -- inside the sending hours when those are switched on."""
+    """The send-run parameters for the first daily plan due today and not yet run, or None. Plans
+    run at most once a day each -- inside the sending hours when those are switched on. Plans past
+    their last day are switched off on the way."""
     settings = settings or db.get_settings()
-    plan = dict(settings.get("send_plan") or {})
-    if not plan.get("active"):
-        return None
+    plans = _plans(settings)
     today = _local_day(settings, now).isoformat()
-    if today > plan.get("until_day", ""):
-        plan["active"] = False
-        db.set_settings({"send_plan": plan})
+    expired = [k for k, p in plans.items() if p.get("active") and today > p.get("until_day", "")]
+    for k in expired:
+        plans[k]["active"] = False
+    if expired:
+        _save_plans(plans)
+    due = [p for p in plans.values() if p.get("active") and p.get("last_day") != today
+           and today >= p.get("start_day", today)]
+    if not due or not send_window(settings, now)[0] or not smtp_configured():
         return None
-    if plan.get("last_day") == today or today < plan.get("start_day", today):
-        return None
-    if not send_window(settings, now)[0] or not smtp_configured():
-        return None
+    due.sort(key=lambda p: (p.get("start_day", ""), p.get("campaign", "")))
+    plan = due[0]
     return {"campaign": plan.get("campaign", ""), "only_fit": bool(plan.get("only_fit")), "max": int(plan["count"]),
             "plan_day": today}
 
 
-def mark_plan_ran(day):
-    plan = dict(db.get_settings().get("send_plan") or {})
+def mark_plan_ran(day, campaign=""):
+    plans = _plans(db.get_settings())
+    plan = plans.get(campaign or "")
     if plan:
         plan["last_day"] = day
         plan["runs"] = int(plan.get("runs") or 0) + 1
-        db.set_settings({"send_plan": plan})
+        _save_plans(plans)
 
 
 def run_send_bulk(ctx, params):
@@ -1625,7 +1710,7 @@ def run_send_bulk(ctx, params):
     ok, why = send_window(settings)
     if not ok:
         raise SendError(why)
-    halt = too_many_bounces(settings)
+    halt = too_many_bounces(settings, params.get("campaign", ""))
     if halt:
         raise SendError(halt)
     filters = {"send_status": "unsent", "channel": "email", "drafted": "yes", "dnc": "no", "open_stage": True}
@@ -1650,7 +1735,8 @@ def run_send_bulk(ctx, params):
     sent = failed = skipped = 0
     stuck = None          # a lead whose send failed for a reason that may be ours, not theirs
     with smtp_session():
-        sent, failed, skipped, stuck = _bulk_loop(ctx, ids, settings, int(params.get("max") or 0))
+        sent, failed, skipped, stuck = _bulk_loop(ctx, ids, settings, int(params.get("max") or 0),
+                                                  params.get("campaign", ""))
     if stuck is not None:
         ctx.log(f"Lead {stuck[0]} was left unsent: {stuck[1]}")
     return f"{sent} sent, {failed} failed, {skipped} skipped"
@@ -1661,10 +1747,16 @@ def _nullcontext():
     yield
 
 
-def _bulk_loop(ctx, ids, settings, most=0):
+def _bulk_loop(ctx, ids, settings, most=0, campaign=""):
     sent = failed = skipped = 0
     stuck = None
+    full = set()                    # campaigns whose own inboxes are full today (only with pinned inboxes)
     for i, lead_id in enumerate(ids, 1):
+        if full:
+            lead_now = db.get_lead(lead_id)
+            if lead_now and lead_now["campaign"] in full:
+                ctx.progress(i)
+                continue
         if most and sent >= most:
             ctx.log(f"Sent the {most} you asked for in this run -- the rest stay queued.")
             break
@@ -1686,7 +1778,7 @@ def _bulk_loop(ctx, ids, settings, most=0):
                 failed += 1
                 stuck = None
             if sent % 50 == 0:
-                halt = too_many_bounces(settings)
+                halt = too_many_bounces(settings, campaign)
                 if halt:
                     ctx.log(halt)
                     break
@@ -1694,6 +1786,12 @@ def _bulk_loop(ctx, ids, settings, most=0):
                 break
         except SendError as e:
             ctx.progress(i)
+            if isinstance(e, CampaignFull):
+                ctx.log(f"{e.campaign}: {e}")
+                full.add(e.campaign)
+                if not any((db.get_lead(x) or {}).get("campaign") not in full for x in ids[i:]):
+                    break                   # nothing left that another inbox could send
+                continue
             if e.code == 429:
                 ctx.log(str(e))
                 break

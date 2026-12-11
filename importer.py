@@ -77,6 +77,15 @@ EXACT = {
     "locality": "area", "area": "area", "neighbourhood": "area", "neighborhood": "area", "sub_locality": "area",
     "district": "area", "region": "state", "province": "state",
     "notes": "notes", "note": "notes", "description": "notes",
+    # the person's job title (a bare "Title" next to a business column is handled in map_headers)
+    "job_title": "contact_title", "contact_title": "contact_title", "position": "contact_title",
+    "designation": "contact_title",
+    # company size and revenue (Apollo, Outscraper, ZoomInfo-style exports)
+    "employees": "employee_count", "employee_count": "employee_count", "num_employees": "employee_count",
+    "number_of_employees": "employee_count", "company_size": "employee_count", "headcount": "employee_count",
+    "estimated_num_employees": "employee_count",
+    "annual_revenue": "annual_revenue", "revenue": "annual_revenue", "company_revenue": "annual_revenue",
+    "certifications": "certifications", "certification": "certifications",
     "source": "source_label", "campaign": "campaign",
 }
 
@@ -179,7 +188,7 @@ def map_headers(headers):
         if key == "url" and url_is_maps:
             target = "google_maps_url"
         if explicit_business and key in ("name", "title"):
-            target = "contact_name" if key == "name" else None
+            target = "contact_name" if key == "name" else "contact_title"
         if target is None and not any(w in key.split("_") for w in _TEXTY):
             # any "<something> name" column: Clinic Name, Name of Practice, Shop, Owner Name ...
             target = schema.name_header_target(key)

@@ -24,7 +24,7 @@ How a run works:
 Tunable with environment variables (all optional):
   SCRAPER_SCROLL_DELAY_MIN / _MAX   pause between scrolls of the results list   (0.7 / 1.3 s)
   SCRAPER_DETAIL_DELAY_MIN / _MAX   pause between batches of listing pages      (0.4 / 0.9 s)
-  SCRAPER_DETAIL_TABS               listing pages loaded at once, 1-4           (1)
+  SCRAPER_DETAIL_TABS               listing pages loaded at once, 1-4  (by memory: 1 at 512 MB, 2 at 1 GB, 4 at 2 GB+, 3 if no limit)
   SCRAPER_MEMORY_LIMIT_MB           the server's memory; the scraper backs off at 85% of it
                                     (container limit if reported, 512 on Render, 0 = off)
   SCRAPER_RECYCLE_EVERY             open fresh tabs after this many listings    (20)
@@ -271,6 +271,23 @@ def _used_mb():
     return max(_tree_mb(), _container_mb())
 
 
+def detail_tabs():
+    """How many listing pages to load at once. SCRAPER_DETAIL_TABS (1-4) decides when set; otherwise
+    it follows the memory this server may use: 1 at Render's free 512 MB (each tab is ~100-150 MB),
+    2 from 1 GB, 4 from 2 GB, 3 when there's no limit at all (your own computer). If memory still gets
+    tight mid-run, the run drops back to one tab on its own."""
+    if str(config.env("SCRAPER_DETAIL_TABS", "") or "").strip():
+        return _env_count("SCRAPER_DETAIL_TABS", 1, 1, 4)
+    limit = _memory_limit_mb()
+    if not limit:
+        return 3
+    if limit >= 2048:
+        return 4
+    if limit >= 1024:
+        return 2
+    return 1
+
+
 def _memory_tight():
     limit = _memory_limit_mb()
     return bool(limit) and _used_mb() > limit * 0.85
@@ -421,7 +438,7 @@ def _scrape_details(context, links, extract, finish, results, progress, ctx, on_
     is skipped; several in a row means the site is refusing us, and the run stops with a
     clear message -- everything read up to that point is already saved."""
     total = len(links)
-    n_tabs = min(_env_count("SCRAPER_DETAIL_TABS", 1, 1, 4), max_tabs)
+    n_tabs = min(detail_tabs(), max_tabs)
     tight_rounds = 0
     recycle = _env_count("SCRAPER_RECYCLE_EVERY", 20, 5, 500)
     pause = _delay_range("DETAIL", 0.4, 0.9)
@@ -938,7 +955,7 @@ def run_scrape(ctx, params):
     cur = {"query": searches[0][0]}
 
     st = {"checked": 0, "kept": 0, "inserted": 0, "merged": 0, "skipped_suppressed": 0,
-          "known": 0, "limit": "", "cost": None}
+          "known": 0, "limit": "", "cost": None, "phone": 0, "site": 0, "email": 0}
     handled = set()
 
     def has_real_site(url):
@@ -954,6 +971,10 @@ def run_scrape(ctx, params):
             # and AI budget on it. Drop it here instead.
             return True
         st["kept"] += 1
+        norm = schema.normalize_lead(row)
+        st["phone"] += bool(norm.get("phone"))
+        st["site"] += bool(norm.get("has_website"))
+        st["email"] += bool(norm.get("email"))
         # numbers on an Indian listing are Indian, whatever the account's default country is
         # (a campaign's own country code, when it has one, still wins)
         with schema.calling_code(cur.get("cc", "")):
@@ -1069,12 +1090,18 @@ def run_scrape(ctx, params):
             + (f", {st['skipped_suppressed']} on do-not-contact" if st["skipped_suppressed"] else "")
             + (f", {st['known']} not re-opened (already in your leads)" if st["known"] else ""))
     ctx.log(f"{kept} scraped -> {tail}")
+    if kept:
+        reach = (f"Of the {kept} scraped: {st['phone']} with a phone number, {st['site']} with a website, "
+                 f"{st['email']} with an email")
+        ctx.log(reach + (" (Enrich finds more emails from their websites)." if st["site"] > st["email"] else "."))
     msg = (f"{checked} checked, {kept} had no website -> {tail}" if only_no_website
            else f"{kept} scraped -> {tail}")
     if many:
         msg = f"{ran} of {len(searches)} searches run: " + msg
         if failed:
             msg += f" -- {len(failed)} ended early ({'; '.join(failed[:3])}{'...' if len(failed) > 3 else ''})"
+    if kept:
+        msg += f" ({st['phone']} with phone, {st['site']} with website, {st['email']} with email)"
     if st["limit"]:
         msg += f" -- stopped early: {st['limit']}"
     if st["cost"] is not None:

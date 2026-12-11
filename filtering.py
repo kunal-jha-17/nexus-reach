@@ -64,6 +64,10 @@ def lead_summary(lead):
         ("linkedin", lead.get("linkedin_url")),
         ("yelp", lead.get("yelp_url")),
         ("owner/contact", lead.get("contact_name")),
+        ("contact_title", lead.get("contact_title")),
+        ("employees", lead.get("employee_count")),
+        ("annual_revenue_usd", lead.get("annual_revenue")),
+        ("certifications", lead.get("certifications")),
         ("notes", lead.get("notes")),
         ("enrichment_notes", lead.get("enrichment_notes")),
     ]

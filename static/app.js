@@ -127,7 +127,33 @@ function route() {
   renderJobs();
   refreshJobs();
 }
+// Unsaved Settings: typing in Messaging/Sending (saved by "Save settings") or Connections (saved by
+// "Save connections") marks it; leaving Settings then asks first, so nothing typed is lost by a click.
+['input', 'change'].forEach((ev) => document.addEventListener(ev, (e) => {
+  if (!e.isTrusted || !e.target.closest) return;
+  if (e.target.closest('#st-conn')) state.connDirty = true;
+  else if (e.target.closest('#view-settings [data-pane="messaging"], #view-settings [data-pane="sending"]')) state.settingsDirty = true;
+}, true));
+let lastHash = location.hash;
+window.addEventListener('hashchange', (e) => {
+  const leavingSettings = state.shown === 'settings' && parseHash()[0] !== 'settings';
+  if (leavingSettings && (state.settingsDirty || state.connDirty)
+      && !confirm('You have changes in Settings that aren\'t saved. Leave without saving them?')) {
+    e.stopImmediatePropagation();
+    history.replaceState(null, '', lastHash);       // stay put, keep what was typed
+    return;
+  }
+  if (leavingSettings) { state.settingsDirty = false; state.connDirty = false; }
+  lastHash = location.hash;
+}, true);
+window.addEventListener('beforeunload', (e) => {
+  if (state.settingsDirty || state.connDirty) { e.preventDefault(); e.returnValue = ''; }
+});
 window.addEventListener('hashchange', route);
+// a second copy of a button (e.g. Save at the bottom of a long card) just presses the first one
+document.addEventListener('click', (e) => {
+  const b = e.target.closest('[data-click]'); if (b) $(b.dataset.click).click();
+});
 
 /* ------------------------------------------------------------ shared data */
 async function loadCampaigns() {
@@ -173,8 +199,46 @@ function repliesHtml(list, emptyText) {
     : `<div class="empty small"><b>No replies waiting</b>${esc(emptyText)}</div>`;
 }
 
+// The A/B test card: two campaigns side by side, remembered in this browser only.
+function abSaved() { try { return JSON.parse(localStorage.getItem('nr-ab') || 'null'); } catch (e) { return null; } }
+function abSave(v) { try { localStorage.setItem('nr-ab', JSON.stringify(v)); } catch (e) { /* private window */ } }
+async function loadAbTest() {
+  const names = (state.campaigns || []).filter((c) => c.status !== 'archived').map((c) => c.name);
+  $('#ab-card').hidden = names.length < 2;
+  if (names.length < 2) return;
+  let pick = abSaved() || [];
+  if (!(pick.length === 2 && pick.every((n) => names.includes(n)) && pick[0] !== pick[1])) {
+    const preferred = ['test-msp', 'test-shops'].filter((n) => names.includes(n));
+    pick = preferred.length === 2 ? preferred : [names[0], names[1]];
+  }
+  $('#ab-a').innerHTML = names.map((n) => opt(n, n, n === pick[0])).join('');
+  $('#ab-b').innerHTML = names.map((n) => opt(n, n, n === pick[1])).join('');
+  const d = await api(`/api/experiment?campaigns=${encodeURIComponent(pick.join(','))}`);
+  const best = d.rows.length === 2 && d.rows[0].delivered && d.rows[1].delivered && d.rows[0].booked_per_400 !== d.rows[1].booked_per_400
+    ? (d.rows[0].booked_per_400 > d.rows[1].booked_per_400 ? 0 : 1) : -1;
+  $('#ab-body').innerHTML = d.rows.map((r, i) => {
+    const tone = r.verdict.startsWith('stop') ? 'bad' : r.verdict.startsWith('working') ? 'ok' : r.verdict.startsWith('running') ? 'info' : 'warn';
+    return `<div class="ab-col">
+      <h3><a href="#campaign/${encodeURIComponent(r.campaign)}">${esc(r.campaign)}</a>${i === best ? ' <span class="chip ok">ahead</span>' : ''}</h3>
+      <div class="ab-progress"><div class="bar"><i style="width:${r.progress}%"></i></div>
+        <span class="muted">${r.delivered.toLocaleString()} of ${r.target} delivered</span></div>
+      <div class="kv"><span>Bounces</span><b class="${r.bounce_rate > 3 ? 'bad-text' : ''}">${r.bounced} (${r.bounce_rate}%)</b></div>
+      <div class="kv"><span>Replies</span><b>${r.replied} (${r.reply_rate}%)</b></div>
+      <div class="kv"><span>Interested or asked a question</span><b>${r.positive} (${r.positive_rate}%)</b></div>
+      <div class="kv"><span>Calls booked</span><b>${r.booked}${r.held ? ` <span class="muted">(${r.held} held)</span>` : ''}</b></div>
+      <div class="kv"><span>Booked per 400 delivered</span><b>${r.booked_per_400}</b></div>
+      <div class="ab-verdict ${tone}">${esc(r.verdict)}</div></div>`;
+  }).join('');
+}
+['#ab-a', '#ab-b'].forEach((sel) => $(sel).addEventListener('change', () => {
+  const a = $('#ab-a').value, b = $('#ab-b').value;
+  if (a === b) { toast('Pick two different campaigns to compare.', 'err'); return; }
+  abSave([a, b]); run(loadAbTest);
+}));
+
 async function loadDashboard() {
   await Promise.all([loadCampaigns(), loadSettings(), loadConfig()]);
+  loadAbTest().catch(() => { $('#ab-card').hidden = true; });
   const camp = $('#dash-campaign').value, q = camp ? `?campaign=${encodeURIComponent(camp)}` : '';
   const [s, replies] = await Promise.all([api('/api/stats' + q), api('/api/replies' + q)]);
   const st = s.by_stage, sent = s.by_send_status.sent || 0, e = s.email;
@@ -238,7 +302,13 @@ function syncScrapeForm() {
   const apify = p === 'apify_maps';
   $('#sc-max').max = apify ? 5000 : 200;
   if (!apify && +$('#sc-max').value > 200) $('#sc-max').value = 200;
-  $('#sc-contacts-row').hidden = !apify;
+  $('#sc-contacts-row').hidden = !apify && !alsoChecked().includes('apify_maps');
+  $$('#sc-also [data-p]').forEach((l) => {
+    const off = l.dataset.p === p || (state.config && (l.dataset.p === 'apify_maps' ? !state.config.apify : !state.config.playwright));
+    l.hidden = off;
+    if (off) l.querySelector('input').checked = false;
+  });
+  $('#sc-also-field').hidden = $$('#sc-also [data-p]').every((l) => l.hidden);
   if (state.config) {
     const needBrowser = !apify;
     $('#sc-go').disabled = needBrowser ? !state.config.playwright : !state.config.apify;
@@ -258,6 +328,8 @@ function syncScrapeForm() {
   }
 }
 $('#sc-platform').addEventListener('change', syncScrapeForm);
+function alsoChecked() { return $$('#sc-also input:checked').map((i) => i.value); }
+$('#sc-also').addEventListener('change', () => { syncScrapeForm(); updateScrapePlan(); });
 
 async function loadFind() {
   await Promise.all([loadCampaigns(), loadConfig(), loadSettings()]);
@@ -284,14 +356,29 @@ function scrapeBody() {
   return { platform: $('#sc-platform').value, query: tidy($('#sc-query').value), location: tidy($('#sc-location').value),
     max_results: +$('#sc-max').value || 30, campaign: $('#sc-campaign').value.trim(),
     only_no_website: $('#sc-nosite').checked, then_pipeline: $('#sc-then').checked,
-    contacts: $('#sc-platform').value === 'apify_maps' && $('#sc-contacts').checked };
+    contacts: ($('#sc-platform').value === 'apify_maps' || alsoChecked().includes('apify_maps')) && $('#sc-contacts').checked };
 }
 $('#sc-go').addEventListener('click', () => run(async () => {
-  const r = await api('/api/scrape', { method: 'POST', body: scrapeBody() });
-  toast(`Scrape started${r.searches > 1 ? ` (${r.searches} searches)` : ''} — progress appears under Scrape runs.`, 'ok'); refreshJobs();
+  const also = alsoChecked();
+  const b = scrapeBody();
+  if (also.length) b.platforms = [b.platform, ...also];
+  const r = await api('/api/scrape', { method: 'POST', body: b });
+  if (r.jobs) {
+    const names = { google_maps: 'Google Maps', apify_maps: 'Apify', yelp: 'Yelp', instagram: 'Instagram' };
+    toast(`Started ${r.jobs.map((j) => names[j.platform]).join(', ')} — they run one after another under Scrape runs.`
+      + (r.skipped.length ? ` Skipped: ${r.skipped.join('; ')}` : ''), r.skipped.length ? 'err' : 'ok');
+  } else {
+    toast(`Scrape started${r.searches > 1 ? ` (${r.searches} searches)` : ''} — progress appears under Scrape runs.`, 'ok');
+  }
+  refreshJobs();
 }));
 $('#sc-schedule').addEventListener('click', () => run(async () => {
-  await api('/api/schedules', { method: 'POST', body: { ...scrapeBody(), interval_hours: +$('#sc-hours').value || 24 } });
+  const b = scrapeBody();
+  for (const p of [b.platform, ...alsoChecked()]) {
+    const q = p === 'instagram' && p !== b.platform ? b.query.split('; ').map((x) => x.replace(/[^\w]/g, '')).join('; ') : b.query;
+    await api('/api/schedules', { method: 'POST', body: { ...b, platform: p, query: q, contacts: p === 'apify_maps' && b.contacts,
+      interval_hours: +$('#sc-hours').value || 24 } });
+  }
   toast('Scheduled.', 'ok'); loadFind();
 }));
 $('#schedule-list').addEventListener('click', (e) => run(async () => {
@@ -413,12 +500,19 @@ function updateScrapePlan() {
   const q = splitMulti($('#sc-query').value).length;
   const l = $('#sc-platform').value === 'instagram' ? 0 : splitMulti($('#sc-location').value).length;
   const n = q * Math.max(l, 1), max = +$('#sc-max').value || 30;
+  const srcs = 1 + alsoChecked().length;
   if ($('#sc-platform').value === 'apify_maps' && n >= 1) {
     const places = n * max, usd = places * 4 / 1000;
     el.hidden = false; el.className = 'hint' + (n > 40 ? ' bad-text' : '');
     el.textContent = n > 40 ? `That's ${n} searches — the most one run can do is 40.`
       : `${n} search${n === 1 ? '' : 'es'} × up to ${max.toLocaleString()} places = at most ${places.toLocaleString()} places, `
         + `about $${usd.toFixed(2)} on Apify at ~$4 per 1,000${$('#sc-contacts').checked ? ' plus the contact add-on' : ''} (your Apify plan decides the real price).`;
+    return;
+  }
+  if (srcs > 1 && n >= 1) {
+    el.hidden = false; el.className = 'hint' + (n > 40 ? ' bad-text' : '');
+    el.textContent = n > 40 ? `That's ${n} searches per source — the most one run can do is 40.`
+      : `${n} search${n === 1 ? '' : 'es'} on each of ${srcs} sources, run one source after another, up to ${max} listings per search.`;
     return;
   }
   if (n <= 1) { el.hidden = true; return; }
@@ -433,7 +527,9 @@ attachSuggest('#f-q', 'lead_search');
 
 /* ------------------------------------------------------------ leads table */
 function filterValues() {
-  const f = { q: $('#f-q').value.trim(), campaign: $('#f-campaign').value, stage: $('#f-stage').value,
+  const [minEmp, maxEmp] = ($('#f-size').value || '-').split('-');
+  const f = { q: $('#f-q').value.trim(), campaign: $('#f-campaign').value, stage: $('#f-stage').value, shortlist: $('#f-shortlist').value,
+    min_employees: minEmp, max_employees: maxEmp, min_revenue: $('#f-revenue').value,
     fit: $('#f-fit').value, channel: $('#f-channel').value, has: $('#f-has').value, sent: $('#f-sent').value };
   Object.keys(f).forEach((k) => { if (f[k] === '') delete f[k]; });
   return f;
@@ -445,12 +541,12 @@ function initLeadFilters() {
 }
 
 async function loadLeads() {
-  await loadCampaigns();
+  await Promise.all([loadCampaigns(), loadShortlists()]);
   await loadSettings().catch(() => {});
   const L = state.leads;
   if (state.pendingFilter) {
     const p = state.pendingFilter; state.pendingFilter = null;
-    ['q', 'campaign', 'stage', 'fit', 'channel', 'has', 'sent'].forEach((k) => { $(`#f-${k}`).value = p[k] !== undefined ? p[k] : ''; });
+    ['q', 'campaign', 'stage', 'shortlist', 'fit', 'channel', 'has', 'sent'].forEach((k) => { $(`#f-${k}`).value = p[k] !== undefined ? p[k] : ''; });
     L.page = 0; L.selected.clear(); L.allMatching = false;
   }
   const p = new URLSearchParams({ ...filterValues(), sort: $('#f-sort').value, limit: L.size, offset: L.page * L.size });
@@ -479,6 +575,54 @@ function sentChip(l) {
   return l.message ? '<span class="chip warn">Drafted</span>' : '<span class="muted dash">—</span>';
 }
 
+// Shortlist: Kunal's own grouping of leads -- Hot / Warm / Cold built in, plus any category he names.
+const BUILTIN_SHORTLISTS = ['hot', 'warm', 'cold'];
+state.shortlists = state.shortlists || BUILTIN_SHORTLISTS.map((name) => ({ name, builtin: true, count: 0 }));
+const shortLabel = (v) => (BUILTIN_SHORTLISTS.includes(v) ? v[0].toUpperCase() + v.slice(1) : v);
+const shortClass = (v) => `small shortlist sl-${!v ? 'none' : BUILTIN_SHORTLISTS.includes(v) ? v : 'custom'}`;
+async function loadShortlists() {
+  state.shortlists = (await api('/api/shortlists')).categories; state.shortlistsLoaded = true;
+  const names = state.shortlists.map((c) => c.name);
+  const f = $('#f-shortlist'), cur = f.value;
+  f.innerHTML = opt('', 'Any shortlist') + names.map((n) => opt(n, BUILTIN_SHORTLISTS.includes(n) ? `${shortLabel(n)} leads` : n)).join('')
+    + opt('__none__', 'Not shortlisted');
+  f.value = [...f.options].some((o) => o.value === cur) ? cur : '';
+  $('#bulk-shortlist').innerHTML = opt('', 'Move to…') + names.map((n) => opt(n, BUILTIN_SHORTLISTS.includes(n) ? `${shortLabel(n)} leads` : n)).join('')
+    + opt('__new__', '＋ New category…') + opt('none', 'Remove from shortlist');
+}
+function shortlistSelect(l, id = '') {
+  const cur = l.shortlist || '';
+  const names = state.shortlists.map((c) => c.name);
+  if (cur && !names.includes(cur)) names.push(cur);
+  return `<select class="${shortClass(cur)}" data-short="${l.id}" data-cur="${esc(cur)}" ${id ? `id="${id}"` : ''} aria-label="Shortlist ${esc(l.business_name)}">`
+    + opt('', 'None', !cur) + names.map((n) => opt(n, shortLabel(n), n === cur)).join('')
+    + opt('__new__', '＋ New category…') + '</select>';
+}
+function askNewCategory() {
+  const name = (prompt('Name the new shortlist category (for example "Follow up Monday" or "VIP"):') || '').replace(/\s+/g, ' ').trim();
+  if (!name) return null;
+  if (name.length > 40) throw new Error('A shortlist name can be at most 40 characters.');
+  return name;
+}
+async function setShortlist(sel) {
+  let v = sel.value;
+  if (v === '__new__') {
+    try { v = askNewCategory(); } catch (e) { sel.value = sel.dataset.cur; throw e; }
+    if (v === null) { sel.value = sel.dataset.cur; return; }
+  }
+  const r = await api(`/api/leads/${sel.dataset.short}`, { method: 'PATCH', body: { shortlist: v } });
+  v = r.lead.shortlist;
+  const isNew = v && !state.shortlists.some((c) => c.name === v);
+  if (isNew) await loadShortlists();
+  const row = state.leads.rows.find((x) => x.id === +sel.dataset.short); if (row) row.shortlist = v;
+  sel.outerHTML = shortlistSelect({ id: +sel.dataset.short, shortlist: v, business_name: (row && row.business_name) || '' }, sel.id);
+  toast(v ? `Moved to ${shortLabel(v)}.` : 'Removed from the shortlist.', 'ok');
+  if (state.view === 'leads' && (isNew || $('#f-shortlist').value)) loadLeads();
+}
+$('#leads-body').addEventListener('change', (e) => {
+  const sel = e.target.closest('[data-short]'); if (sel) run(() => setShortlist(sel));
+});
+
 function renderLeads() {
   const L = state.leads;
   $('#leads-body').innerHTML = L.rows.map((l) => {
@@ -491,7 +635,8 @@ function renderLeads() {
       <td class="num" data-l="Score" title="${esc(l.score_reasons)}">${l.score}</td>
       <td data-l="Fit">${fitChip(l)}</td>
       <td class="nowrap" data-l="Channel">${esc(CHANNEL_LABEL[l.channel] || l.channel)}${l.channel_locked ? ' <span class="muted" title="Chosen by hand">•</span>' : ''}</td>
-      <td data-l="Stage"><span class="chip stage-${l.stage}">${l.stage}</span></td>
+      <td data-l="Stage"><span class="chip stage-${l.stage}">${l.stage}</span>${l.meeting_status ? `<div class="sub-chip">${meetingChip(l)}</div>` : ''}</td>
+      <td data-l="Shortlist">${shortlistSelect(l)}</td>
       <td data-l="Outreach">${sentChip(l)}</td></tr>`;
   }).join('');
   const empty = $('#leads-empty');
@@ -523,7 +668,7 @@ function updateBulkBar() {
 
 const reloadLeads = debounce(() => { state.leads.page = 0; state.leads.selected.clear(); state.leads.allMatching = false; run(loadLeads); }, 250);
 ['#f-q'].forEach((s) => $(s).addEventListener('input', reloadLeads));
-['#f-campaign', '#f-stage', '#f-fit', '#f-channel', '#f-has', '#f-sent', '#f-sort'].forEach((s) => $(s).addEventListener('change', reloadLeads));
+['#f-campaign', '#f-stage', '#f-shortlist', '#f-size', '#f-revenue', '#f-fit', '#f-channel', '#f-has', '#f-sent', '#f-sort'].forEach((s) => $(s).addEventListener('change', reloadLeads));
 $('#pg-prev').addEventListener('click', () => { state.leads.page--; run(loadLeads); });
 $('#pg-next').addEventListener('click', () => { state.leads.page++; run(loadLeads); });
 
@@ -538,6 +683,7 @@ $('#leads-body').addEventListener('click', (e) => {
     updateBulkBar();
     return;
   }
+  if (e.target.closest('[data-short]')) return;
   const tr = e.target.closest('tr'); if (tr) run(() => openLead(+tr.dataset.id));
 });
 $('#sel-page').addEventListener('change', (e) => {
@@ -585,9 +731,24 @@ $('#bulk-stage').addEventListener('change', (e) => run(async () => {
   await api('/api/leads/bulk', { method: 'POST', body: { ...bulkPayload(), action: 'set_stage', value: e.target.value } });
   e.target.value = ''; toast('Stage updated.', 'ok'); afterBulk();
 }));
+$('#bulk-shortlist').addEventListener('change', (e) => run(async () => {
+  let v = e.target.value; if (!v) return;
+  if (v === '__new__') {
+    try { v = askNewCategory(); } finally { if (!v) e.target.value = ''; }
+    if (!v) return;
+  }
+  await api('/api/leads/bulk', { method: 'POST', body: { ...bulkPayload(), action: 'set_shortlist', value: v === 'none' ? '' : v } });
+  e.target.value = ''; toast(v === 'none' ? 'Removed from the shortlist.' : `Moved to ${shortLabel(v)}.`, 'ok'); afterBulk();
+}));
 $('#ld-add').addEventListener('click', () => openNewLead());
 
 /* ------------------------------------------------------------ campaigns */
+document.addEventListener('click', (e) => {
+  const a = e.target.closest('[data-cd-short]'); if (!a || !state.cd) return;
+  e.preventDefault();
+  state.pendingFilter = { campaign: state.cd.campaign.name, shortlist: a.dataset.cdShort };
+  location.hash = '#leads';
+});
 function renderRailCampaigns() {
   const list = state.campaigns.filter((c) => c.status !== 'archived').slice(0, 12);
   $('#rail-campaigns').innerHTML = list.map((c) =>
@@ -638,6 +799,9 @@ function funnelHtml(funnel) {
   }).join('');
 }
 function chartHtml(series) {
+  if (!series.some((d) => d.sent || d.replies)) {
+    return '<div class="empty"><b>Nothing sent in the last 14 days</b>Messages sent and replies received show up here day by day.</div>';
+  }
   const max = Math.max(1, ...series.map((d) => Math.max(d.sent, d.replies)));
   const H = 100;
   return `<div class="chart">${series.map((d) =>
@@ -694,6 +858,12 @@ async function loadCampaignView(name) {
   $('#cd-funnel').innerHTML = f.leads ? funnelHtml(d.funnel)
     + `<div class="hint" style="margin-top:8px">Enriched ${d.progress.enriched} · judged ${d.progress.judged} · messages drafted ${d.progress.drafted} (of ${d.progress.total})</div>`
     : '<div class="empty"><b>No leads in this campaign yet</b>Use <b>Add leads</b> above to import a CSV or start a scrape into it.</div>';
+  const sl = d.shortlist || {};
+  if (f.leads) {
+    $('#cd-funnel').innerHTML += `<div class="hint shortlist-counts" style="margin-top:8px">Shortlist: `
+      + [...BUILTIN_SHORTLISTS, ...Object.keys(sl).filter((k) => !BUILTIN_SHORTLISTS.includes(k)).sort()].map((k) =>
+        `<a href="#leads" data-cd-short="${esc(k)}">${esc(shortLabel(k))} ${sl[k] || 0}</a>`).join('') + '</div>';
+  }
 
   const q = d.queue;
   q.replies = (d.replies || []).length;
@@ -743,6 +913,17 @@ function fillCampaignSettings(d) {
   $('#cs-tpl-on').checked = tplOn; state.csTpl.set(tplOn ? c.templates : d.global.templates);
   $('#cs-tpl').hidden = !tplOn; $('#cs-tpl-add').hidden = !tplOn; $('#cs-tpl-help').hidden = !tplOn;
   $('#cs-tpl-help').innerHTML = placeholderHelp();
+  renderCampaignInboxes(c.inbox_ids || []);
+}
+async function renderCampaignInboxes(pinned) {
+  let d;
+  try { d = await api('/api/inboxes'); } catch (e) { $('#cs-inboxes-field').hidden = true; return; }
+  const list = [{ id: 'main', from_email: d.main.from_email || 'Main inbox', ready: !!d.main.transport },
+    ...d.inboxes.map((ib) => ({ id: ib.id, from_email: ib.from_email || ib.smtp_user || ib.id, ready: !!ib.transport }))];
+  $('#cs-inboxes-field').hidden = list.length < 2;          // with one mailbox there's nothing to choose
+  $('#cs-inboxes').innerHTML = list.map((ib) =>
+    `<label class="check"><input type="checkbox" value="${esc(ib.id)}" ${pinned.includes(ib.id) ? 'checked' : ''}>
+      <span>${esc(ib.from_email)}${ib.id === 'main' ? ' <span class="muted">(main)</span>' : ''}${ib.ready ? '' : ' <span class="muted">(not set up)</span>'}</span></label>`).join('');
 }
 $('#cs-prio-on').addEventListener('change', (e) => { $('#cs-prio').hidden = !e.target.checked; });
 $('#cs-tpl-on').addEventListener('change', (e) => { ['#cs-tpl', '#cs-tpl-add', '#cs-tpl-help'].forEach((x) => { $(x).hidden = !e.target.checked; }); });
@@ -756,6 +937,7 @@ $('#cs-save').addEventListener('click', () => run(async () => {
     followup_steps: $('#cs-seq-on').checked ? state.csSeq.get() : [],
     channel_priority: $('#cs-prio-on').checked ? state.csPrio.get() : [],
     templates: $('#cs-tpl-on').checked ? state.csTpl.get() : [],
+    ...($('#cs-inboxes-field').hidden ? {} : { inbox_ids: $$('#cs-inboxes input:checked').map((i) => i.value) }),
   } });
   toast('Campaign settings saved.', 'ok');
   loadCampaignView(d.campaign.name);
@@ -898,6 +1080,8 @@ async function loadOutreach() {
     : `automatic, every ${es.reply_check_minutes} min` + (es.last_reply_check_at ? ` (last ${ago(es.last_reply_check_at)})` : '');
   state.emailStatus = es;
   const plan = es.plan || {};
+  const running = Object.values(es.plans || {}).filter((p) => p.active)
+    .sort((a, b) => (a.campaign || '').localeCompare(b.campaign || ''));
   if (!$('#em-count').value) $('#em-count').value = plan.active ? plan.count : Math.min(es.remaining || es.daily_limit, es.daily_limit) || '';
   planNote();
   const capNote = es.provider_cap && es.max_limit > es.provider_cap
@@ -906,8 +1090,10 @@ async function loadOutreach() {
     `<div class="kv"><span>Sent today (all campaigns)</span><b>${es.sent_today.toLocaleString()} of ${es.daily_limit.toLocaleString()}</b></div>` +
     (es.warmup_active ? `<div class="kv"><span>Warm-up</span><b>${es.daily_limit.toLocaleString()} today of your ${es.max_limit.toLocaleString()}/day`
       + (es.warmup_days_left ? ` · full limit in about ${plural(es.warmup_days_left, 'day')}` : '') + '</b></div>' : '') +
-    (plan.active ? `<div class="kv"><span>Daily plan</span><b>${plan.count.toLocaleString()} a day until ${esc(plan.until_day)}${plan.campaign ? ` · ${esc(plan.campaign)}` : ''}
-       · ${plan.ran_today ? 'today\'s run started' : 'next run when sending hours open'} <button class="linklike" id="em-plan-stop">Stop</button></b></div>`
+    (running.length ? running.map((p) => `<div class="kv"><span>Daily plan${running.length > 1 ? ` · ${esc(p.campaign || 'all campaigns')}` : ''}</span>
+       <b>${p.count.toLocaleString()} a day until ${esc(p.until_day)}${running.length === 1 && p.campaign ? ` · ${esc(p.campaign)}` : ''}
+       · ${p.ran_today ? 'today\'s run started' : 'next run when sending hours open'}
+       <button class="linklike" data-plan-stop="${esc(p.campaign || '')}">Stop</button></b></div>`).join('')
       : plan.finished ? `<div class="kv"><span>Daily plan</span><b>finished on ${esc(plan.until_day)}</b></div>` : '') +
     (es.inboxes && es.inboxes.length > 1 ? `<div class="kv"><span>Sending inboxes</span><b>${es.inboxes.length} in rotation</b></div>` : '') +
     capNote +
@@ -963,12 +1149,13 @@ function renderPerformance() {
   const best = rows.length > 1 ? Math.max(...rows.filter((r) => r.contacted >= 20).map((r) => r.reply_rate), -1) : -1;
   $('#pf-table').innerHTML = rows.length ? `<table class="perf"><thead><tr><th>${tab === 'by_template' ? 'Template' : tab === 'by_channel' ? 'Channel' : 'Campaign'}</th>
       <th class="num">Contacted</th><th class="num">Replied</th><th class="num">Interested</th><th class="num">Replied after a follow-up</th>
-      <th class="num">Bounced</th><th class="num">Opted out</th><th class="num">Won</th></tr></thead><tbody>${rows.map((r) =>
+      <th class="num">Calls booked</th><th class="num">Bounced</th><th class="num">Opted out</th><th class="num">Won</th></tr></thead><tbody>${rows.map((r) =>
       `<tr><td>${esc(label(r))}${r.reply_rate === best && best > 0 ? ' <span class="chip ok">best</span>' : ''}</td>
         <td class="num">${r.contacted.toLocaleString()}</td>
         <td class="num">${r.replied} <span class="muted">(${r.reply_rate}%)</span></td>
         <td class="num">${r.interested} <span class="muted">(${r.interested_rate}%)</span></td>
         <td class="num">${r.replied_after_followup}</td>
+        <td class="num">${r.booked || 0}${r.held ? ` <span class="muted">(${r.held} held)</span>` : ''}</td>
         <td class="num ${r.bounce_rate > 3 ? 'bad-text' : ''}">${r.bounced} <span class="muted">(${r.bounce_rate}%)</span></td>
         <td class="num">${r.opted_out}</td><td class="num">${r.won}</td></tr>`).join('')}</tbody></table>
       <p class="hint" style="margin-top:8px">Fewer than about 50 contacted per row is too few to tell two templates apart.</p>`
@@ -997,6 +1184,12 @@ function planNote() {
   if (n && daily) {
     const d = +$('#em-days').value || 1;
     notes.push(`${n.toLocaleString()} a day for ${d} day${d === 1 ? '' : 's'} — up to ${(n * d).toLocaleString()} emails, one run a day inside your sending hours.`);
+    const camp = $('#dr-campaign').value;
+    const others = Object.values(es.plans || {}).filter((p) => p.active && (p.campaign || '') !== camp);
+    const same = (es.plans || {})[camp];
+    notes.push(`This is the daily plan for ${camp ? `“${camp}”` : 'all campaigns'}`
+      + (same && same.active ? ' and replaces the one it has now' : '')
+      + (others.length ? `; the ${others.length === 1 ? 'other plan keeps' : `other ${others.length} plans keep`} running` : '') + '.');
     if (es.warmup_active && n > es.daily_limit) notes.push(`While the account warms up, today allows ${es.daily_limit.toLocaleString()}; it grows each day until it reaches ${n.toLocaleString()}.`);
     if (es.provider_cap && n > es.provider_cap) notes.push(`Your mail account allows about ${es.provider_cap.toLocaleString()} a day — add more sending inboxes (Settings → Connections) or a sending service for more.`);
   }
@@ -1016,10 +1209,11 @@ $('#em-send').addEventListener('click', () => run(async () => {
   refreshJobs(); loadOutreach();
 }));
 document.addEventListener('click', (e) => {
-  if (!e.target.closest('#em-plan-stop')) return;
+  const b = e.target.closest('[data-plan-stop]'); if (!b) return;
+  const camp = b.dataset.planStop;
   run(async () => {
-    if (!confirm('Stop the daily sending plan? A run already going today carries on until you stop it under Recent runs.')) return;
-    await api('/api/send-plan', { method: 'DELETE' }); toast('Daily plan stopped.', 'ok'); loadOutreach();
+    if (!confirm(`Stop the daily plan for ${camp || 'all campaigns'}? A run already going today carries on until you stop it under Recent runs.`)) return;
+    await api(`/api/send-plan?campaign=${encodeURIComponent(camp)}`, { method: 'DELETE' }); toast('Daily plan stopped.', 'ok'); loadOutreach();
   });
 });
 $('#em-replies').addEventListener('click', () => run(async () => {
@@ -1290,7 +1484,7 @@ async function saveConnections() {
   const { set, clear } = collectConnChanges();
   if (!Object.keys(set).length && !clear.length) return null;
   const r = await api('/api/connections', { method: 'PUT', body: { set, clear } });
-  await loadConfig(); renderConnections(r.fields); $('#conn-unreadable').hidden = !r.unreadable;
+  await loadConfig(); renderConnections(r.fields); $('#conn-unreadable').hidden = !r.unreadable; state.connDirty = false;
   if (r.phones_fixed) toast(`${plural(r.phones_fixed, 'phone number')} that couldn't be read before can be now.`, 'ok');
   return r;
 }
@@ -1418,7 +1612,7 @@ async function loadSettingsView() {
   // Until the saved values have arrived the form can't be typed in -- otherwise they would land
   // on top of (and wipe out) whatever had been typed in the meantime.
   $('#view-settings').classList.add('loading');
-  try { await fillSettingsView(); } finally { $('#view-settings').classList.remove('loading'); }
+  try { await fillSettingsView(); } finally { $('#view-settings').classList.remove('loading'); state.settingsDirty = false; }
 }
 async function fillSettingsView() {
   await Promise.all([loadSettings(), loadConfig()]);
@@ -1449,7 +1643,7 @@ async function fillSettingsView() {
     : 'Rejected leads are kept, not deleted — filter by Fit = Rejected to review them.';
   state.tplEditor.set(s.templates); state.prioEditor.set(s.channel_priority);
   $('#ac-name').value = (state.me && state.me.name) || '';
-  renderTwoStep(); renderTeam(); renderPlan();
+  renderTwoStep(); renderTeam(); renderPlan(); renderKeys();
   await renderSuppression();
   const conn = await api('/api/connections');
   renderConnections(conn.fields);
@@ -1501,7 +1695,7 @@ $('#st-save').addEventListener('click', () => run(async () => {
   };
   const dropped = state.tplEditor.get().filter((t) => !(t.name || '').trim() || !(t.body || '').trim()).length;
   state.settings = await api('/api/settings', { method: 'PUT', body });
-  state.exactTouched = undefined;
+  state.exactTouched = undefined; state.settingsDirty = false;
   toast(dropped ? `Settings saved — ${plural(dropped, 'template')} without a name or text ${dropped === 1 ? 'was' : 'were'} left out.` : 'Settings saved.', dropped ? '' : 'ok');
   loadSettingsView();
 }));
@@ -1600,6 +1794,46 @@ $('#tf-disable').addEventListener('click', () => run(async () => {
   await api('/api/auth/2fa/disable', { method: 'POST', body: { password: $('#tf-pw').value } });
   $('#tf-pw').value = ''; await loadConfig(); renderTwoStep(); $('#tf-start').hidden = false; toast('Two-step sign-in is off.', 'ok');
 }));
+
+// API keys for Artemis: only when the server switched the feature on and you're the admin.
+function keyWhen(iso) {
+  if (!iso) return 'never';
+  const d = new Date(iso);
+  return isNaN(d) ? esc(iso) : d.toLocaleString([], { day: 'numeric', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit' });
+}
+async function renderKeys() {
+  const card = $('#keys-card');
+  card.hidden = !(state.me && state.me.artemis_api);
+  if (card.hidden) return;
+  const r = await api('/api/keys');
+  $('#keys-need-2fa').hidden = !!r.totp; $('#keys-create').disabled = !r.totp;
+  $('#keys-list').innerHTML = r.keys.length ? r.keys.map((k) =>
+    `<div class="list-row"><div class="grow"><b>${esc(k.name)}</b> <span class="muted">nrk_…${esc(k.hint)}</span>
+       ${k.revoked_at ? ' <span class="chip">revoked</span>' : ' <span class="chip ok">active</span>'}
+       <div class="sub">created ${keyWhen(k.created_at)} · last used ${keyWhen(k.last_used_at)}</div></div>
+     ${k.revoked_at ? '' : `<button class="btn small danger" data-key-revoke="${k.id}">Revoke</button>`}</div>`).join('')
+    : '<p class="muted">No keys yet.</p>';
+}
+function keyProof() {
+  const password = $('#keys-pw').value, code = $('#keys-code').value.trim();
+  if (!password || !code) throw new Error('Type your password and a two-step code first.');
+  return { password, code };
+}
+$('#keys-create').addEventListener('click', () => run(async () => {
+  const r = await api('/api/keys', { method: 'POST', body: { ...keyProof(), name: $('#keys-name').value } });
+  $('#keys-pw').value = ''; $('#keys-code').value = ''; $('#keys-name').value = '';
+  $('#keys-new').hidden = false;
+  $('#keys-new').innerHTML = `<b>Copy this key now &mdash; it won't be shown again.</b> Put it only in Artemis's <code>.env</code>:<br><code class="selectable">${esc(r.secret)}</code>`;
+  await renderKeys(); toast('Key created.', 'ok');
+}));
+$('#keys-list').addEventListener('click', (e) => {
+  const b = e.target.closest('[data-key-revoke]'); if (!b) return;
+  run(async () => {
+    await api(`/api/keys/${b.dataset.keyRevoke}/revoke`, { method: 'POST', body: keyProof() });
+    $('#keys-pw').value = ''; $('#keys-code').value = ''; $('#keys-new').hidden = true;
+    await renderKeys(); toast('Key revoked. It stops working immediately.', 'ok');
+  });
+});
 
 async function renderUsers() {
   const card = $('#st-users-card');
@@ -1747,8 +1981,11 @@ document.addEventListener('toggle', (e) => {
 
 /* ---------------------------------------------------------------- drawer */
 const DW_SECTIONS = [
-  ['Business', [['business_name', 'Business name', 'wide'], ['contact_name', 'Contact person'], ['trade', 'Trade', 'trade'],
-    ['category_raw', 'Category (as found)'], ['address', 'Address', 'wide'], ['city', 'City'], ['state', 'State / region'], ['country', 'Country (2 letters)']]],
+  ['Business', [['business_name', 'Business name', 'wide'], ['contact_name', 'Contact person'], ['contact_title', 'Their job title'],
+    ['trade', 'Trade', 'trade'], ['category_raw', 'Category (as found)'], ['address', 'Address', 'wide'], ['city', 'City'],
+    ['state', 'State / region'], ['country', 'Country (2 letters)']]],
+  ['Company', [['employee_count', 'Employees'], ['annual_revenue', 'Annual revenue (USD)'],
+    ['certifications', 'Certifications (e.g. ISO 9001, AS9100)', 'wide']]],
   ['Contact', [['phone', 'Phone'], ['email', 'Email'], ['website', 'Website', 'wide'], ['instagram_url', 'Instagram'],
     ['facebook_url', 'Facebook'], ['linkedin_url', 'LinkedIn'], ['yelp_url', 'Yelp page'], ['google_maps_url', 'Google Maps page']]],
   ['Tracking', [['campaign', 'Campaign'], ['stage', 'Stage', 'stage'], ['channel', 'How to reach', 'channel'], ['notes', 'Notes', 'notes']]],
@@ -1768,6 +2005,49 @@ function fieldHtml(key, label, kind, lead) {
   else input = `<input data-f="${key}" value="${esc(v)}">`;
   return `<div class="field${wide}"><label>${esc(label)}</label>${input}</div>`;
 }
+
+// A call with the lead: booked (with when), held, no-show, cancelled -- what the A/B test is judged on.
+const MEETING_LABEL = { booked: 'Call booked', held: 'Call held', no_show: 'No-show', cancelled: 'Cancelled' };
+function meetingWhen(iso) {
+  if (!iso) return '';
+  const d = new Date(iso);
+  return isNaN(d) ? esc(iso) : d.toLocaleString([], { weekday: 'short', day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' });
+}
+function localInputValue(iso) {          // an ISO time as the value a datetime-local box expects, in local time
+  const d = iso ? new Date(iso) : null;
+  if (!d || isNaN(d)) return '';
+  const p = (n) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}T${p(d.getHours())}:${p(d.getMinutes())}`;
+}
+function meetingChip(lead) {
+  if (!lead.meeting_status) return '';
+  const cls = { booked: 'info', held: 'ok', no_show: 'bad', cancelled: '' }[lead.meeting_status] || '';
+  return `<span class="chip ${cls}" title="${esc(MEETING_LABEL[lead.meeting_status] || '')}">${esc(MEETING_LABEL[lead.meeting_status] || lead.meeting_status)}`
+    + `${lead.meeting_status === 'booked' && lead.meeting_at ? ` · ${meetingWhen(lead.meeting_at)}` : ''}</span>`;
+}
+function meetingRow(lead) {
+  const st = lead.meeting_status || '';
+  return `<div class="quick meeting-row"><label class="q-label" for="dw-meet-at">Call</label>
+    ${st ? meetingChip(lead) : ''}
+    <input type="datetime-local" id="dw-meet-at" class="small-input" value="${localInputValue(lead.meeting_at)}" aria-label="Call time">
+    <button class="btn small" data-meet="booked">${st === 'booked' ? 'Update booking' : 'Call booked'}</button>
+    ${st ? `<button class="btn small" data-meet="held">Held</button><button class="btn small" data-meet="no_show">No-show</button>
+      <button class="btn small" data-meet="cancelled">Cancelled</button><button class="linklike" data-meet="">clear</button>` : ''}</div>`;
+}
+$('#dw-body').addEventListener('click', (e) => {
+  const b = e.target.closest('[data-meet]'); if (!b || !state.drawer || !state.drawer.lead) return;
+  e.stopPropagation();
+  run(async () => {
+    const status = b.dataset.meet, typed = $('#dw-meet-at').value;
+    if (status === 'booked' && !typed) throw new Error('Pick the date and time of the call first.');
+    const when = typed ? new Date(typed).toISOString() : '';      // the time as typed here, in this browser's own zone
+    const r = await api(`/api/leads/${state.drawer.lead.id}/meeting`, { method: 'POST',
+      body: { status, ...(status === 'booked' ? { when } : {}) } });
+    toast(status ? `${MEETING_LABEL[status]}${status === 'booked' ? ` — ${meetingWhen(r.lead.meeting_at)}` : ''}.` : 'Call cleared.', 'ok');
+    await openLead(state.drawer.lead.id);
+    if (state.view === 'leads') loadLeads();
+  });
+}, true);
 
 function drawerHtml(lead, events) {
   const isNew = !lead.id;
@@ -1801,12 +2081,15 @@ function drawerHtml(lead, events) {
     lead.instagram_url ? `<a class="btn small" href="${esc(lead.instagram_url)}" target="_blank" rel="noopener">Instagram</a>` : '',
     lead.yelp_url ? `<a class="btn small" href="${esc(lead.yelp_url)}" target="_blank" rel="noopener">Yelp</a>` : '',
   ].filter(Boolean).join('');
+  const isNewLead = !lead.id;
   const nextStages = { new: ['contacted', 'replied'], contacted: ['replied', 'dead'], replied: ['qualified', 'won', 'lost'],
     qualified: ['won', 'lost'], won: [], lost: ['new'], dead: ['new'] }[lead.stage] || [];
-  const quick = `<section class="dw-section"><div class="quick">
-      <span class="chip stage-${lead.stage}">${lead.stage}</span>
-      ${nextStages.map((st) => `<button class="btn small" data-stage="${st}">Mark ${st}</button>`).join('')}
-      <span class="spacer"></span>${links}</div></section>`;
+  const quick = `<section class="dw-section quick-rows">
+      <div class="quick"><span class="q-label">Stage</span><span class="chip stage-${lead.stage}">${lead.stage}</span>
+        ${nextStages.map((st) => `<button class="btn small" data-stage="${st}">Mark ${st}</button>`).join('')}</div>
+      <div class="quick"><label class="q-label" for="dw-short">Shortlist</label>${shortlistSelect(lead, 'dw-short')}</div>
+      ${links ? `<div class="quick"><span class="q-label">Contact</span>${links}</div>` : ''}
+      ${isNewLead ? '' : meetingRow(lead)}</section>`;
   const canEmail = lead.email && state.config && state.config.smtp;
   const followable = lead.email_message_id && lead.send_status === 'sent' && lead.stage === 'contacted';
   const msg = `<section class="dw-section"><h3>Message</h3>
@@ -1824,7 +2107,7 @@ function drawerHtml(lead, events) {
   const evs = events.map((ev) => {
     let d = ev.detail || '';
     try { const j = JSON.parse(d); d = j.snippet || j.text || j.subject || d; } catch (e) { /* plain text */ }
-    return `<div class="ev"><span class="muted">${ago(ev.created_at)}</span><span><b>${esc(ev.kind.replace('_', ' '))}</b> ${esc(String(d).slice(0, 220))}</span></div>`;
+    return `<div class="ev"><span class="muted">${ago(ev.created_at)}</span><span><b>${esc(ev.kind.replace(/_/g, ' '))}</b> ${esc(String(d).slice(0, 220))}</span></div>`;
   }).join('') || '<div class="muted">No activity yet.</div>';
 
   return `${quick}<section class="dw-section"><div class="facts">${facts}</div></section>${secs}${msg}
@@ -1856,6 +2139,7 @@ function closeDrawer() {
 async function openLead(id) {
   if (!state.config) await loadConfig();
   if (!state.settings) await loadSettings();
+  if (!state.shortlistsLoaded) { await loadShortlists(); state.shortlistsLoaded = true; }
   const d = await api(`/api/leads/${id}`);
   openDrawer(d.lead, d.events, d.templates, d.branches || []);
 }
@@ -1921,6 +2205,10 @@ async function refreshDrawer() {
   if (state.view === 'leads') loadLeads();
   if (state.view === 'outreach') loadOutreach();
 }
+$('#dw-body').addEventListener('change', (e) => {
+  const sel = e.target.closest('#dw-short');
+  if (sel) run(async () => { await setShortlist(sel); if (state.view === 'leads') loadLeads(); });
+});
 $('#dw-body').addEventListener('click', (e) => run(async () => {
   const b = e.target.closest('button'); if (!b) return;
   const id = state.drawer.id;

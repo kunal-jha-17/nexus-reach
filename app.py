@@ -14,12 +14,14 @@ malicious website can't add to a cross-site request (CSRF protection).
 """
 import csv
 import io
+import logging
 import os
+import re
 import time
 import traceback
 from datetime import timedelta
 
-from flask import Flask, g, jsonify, redirect, render_template, request, Response, session
+from flask import Flask, abort, g, jsonify, redirect, render_template, request, Response, session
 
 import accounts
 import config
@@ -45,6 +47,76 @@ PUBLIC_PATHS = {"/", "/login", "/api/ping", "/api/auth/status", "/api/auth/login
                 "/api/auth/forgot", "/api/auth/reset", "/reset", "/terms", "/privacy", "/welcome",
                 "/api/auth/invite", "/join"}
 _SAFE_METHODS = ("GET", "HEAD", "OPTIONS")
+
+# Routes an Artemis API key may call (only with ARTEMIS_API_ENABLED=true). An allowlist: anything not
+# here -- settings, connections, inboxes, the team, plans, admin, sign-in/2FA, API keys, pages -- is
+# refused with 403 not_allowed_for_key. "read" changes nothing; "acting" goes through Artemis's
+# approval gate on Artemis's side. Same routes, same code, same limits as the web app.
+KEY_ROUTES = {
+    ("GET", "/api/ping"): "read",
+    ("GET", "/api/config-status"): "read",
+    ("GET", "/api/email-status"): "read",
+    ("GET", "/api/usage"): "read",
+    ("GET", "/api/stats"): "read",
+    ("GET", "/api/performance"): "read",
+    ("GET", "/api/campaigns"): "read",
+    ("GET", "/api/campaigns/<path:name>"): "read",
+    ("GET", "/api/leads"): "read",
+    ("GET", "/api/leads/<int:lead_id>"): "read",
+    ("GET", "/api/export.csv"): "read",
+    ("GET", "/api/replies"): "read",
+    ("GET", "/api/followups-due"): "read",
+    ("GET", "/api/jobs"): "read",
+    ("GET", "/api/jobs/<int:job_id>"): "read",
+    ("GET", "/api/schedules"): "read",
+    ("GET", "/api/suggest"): "read",
+    ("GET", "/api/suppression"): "read",
+    ("GET", "/api/shortlists"): "read",
+    ("GET", "/api/experiment"): "read",
+    ("POST", "/api/leads/<int:lead_id>/final-message"): "read",       # hands back text, changes nothing
+    ("POST", "/api/leads/<int:lead_id>/followup-text"): "read",       # hands back text, changes nothing
+    # find
+    ("POST", "/api/scrape"): "acting",
+    ("POST", "/api/pipeline"): "acting",
+    ("POST", "/api/import"): "acting",
+    ("POST", "/api/schedules"): "acting",
+    ("PATCH", "/api/schedules/<int:sid>"): "acting",
+    ("DELETE", "/api/schedules/<int:sid>"): "acting",
+    # prepare
+    ("POST", "/api/enrich"): "acting",
+    ("POST", "/api/judge"): "acting",
+    ("POST", "/api/draft"): "acting",
+    ("POST", "/api/leads/<int:lead_id>/draft"): "acting",
+    # leads and campaigns
+    ("POST", "/api/leads"): "acting",
+    ("PATCH", "/api/leads/<int:lead_id>"): "acting",
+    ("DELETE", "/api/leads/<int:lead_id>"): "acting",
+    ("POST", "/api/leads/bulk"): "acting",
+    ("POST", "/api/campaigns"): "acting",
+    ("PUT", "/api/campaigns/<path:name>"): "acting",
+    ("DELETE", "/api/campaigns/<path:name>"): "acting",
+    # send
+    ("POST", "/api/leads/<int:lead_id>/send-email"): "acting",
+    ("POST", "/api/send-bulk"): "acting",
+    ("POST", "/api/send-plan"): "acting",
+    ("POST", "/api/leads/<int:lead_id>/followup"): "acting",
+    ("POST", "/api/followups"): "acting",
+    ("POST", "/api/leads/<int:lead_id>/mark-sent"): "acting",
+    ("POST", "/api/leads/<int:lead_id>/meeting"): "acting",
+    # stop (Artemis's kill switch)
+    ("DELETE", "/api/send-plan"): "acting",
+    ("POST", "/api/jobs/<int:job_id>/stop"): "acting",
+    # other
+    ("POST", "/api/check-replies"): "acting",
+    ("POST", "/api/suppression"): "acting",                             # add only; removing is refused
+}
+key_log = logging.getLogger("nexusreach.apikey")
+if not key_log.handlers:                 # its own line on stderr (Render's log); the rest of the app's logging is untouched
+    _h = logging.StreamHandler()
+    _h.setFormatter(logging.Formatter("%(asctime)s %(name)s %(message)s"))
+    key_log.addHandler(_h)
+    key_log.setLevel(logging.INFO)
+    key_log.propagate = False
 # Calls that spend real resources (browser, AI credits, mail) count extra against the rate limit.
 _HEAVY = ("/api/enrich", "/api/judge", "/api/draft", "/api/scrape", "/api/send-bulk", "/api/import",
           "/api/check-replies", "/api/connections/test", "/api/admin/backup", "/api/pipeline",
@@ -133,8 +205,110 @@ def create_app(start_threads=True):
     def can_manage():
         return g.user.get("role", "owner") in ("owner", "admin")
 
+    def _key_error(status, code, message):
+        r = jsonify({"error": message, "code": code})
+        r.status_code = status
+        return r
+
+    def _key_request(raw):
+        """A request made with an Artemis API key (Authorization: Bearer nrk_...). Never falls back to
+        the browser session. Skips only the browser-only checks (the X-Requested-With CSRF header)."""
+        method = "GET" if request.method == "HEAD" else request.method
+        rule = request.url_rule.rule if request.url_rule is not None else ""
+        g.api_key_log = {"key": None, "method": method, "route": rule or "(unknown)"}
+        user, key_id = accounts.user_for_key(raw)
+        if not user:
+            return _key_error(401, "auth_failed", "This API key isn't valid or has been revoked.")
+        g.api_key_id = key_id
+        g.api_key_log["key"] = key_id
+        if (method, rule) not in KEY_ROUTES:
+            return _key_error(403, "not_allowed_for_key", "API keys can't use this. Do it in the web app.")
+        enter(user)
+        if user_limiter:
+            cost = 10 if method != "GET" and request.path.startswith(_HEAVY) else 1
+            ok, wait = user_limiter.allow(f"key|{key_id}", cost)       # its own bucket, not the browser's
+            if not ok:
+                return _too_many(wait)
+        return _key_guards(method, rule)
+
+    def _truthy(v):
+        return v is True or (isinstance(v, (int, float)) and v != 0) or \
+            (isinstance(v, str) and v.strip().lower() in ("1", "true", "yes", "on"))
+
+    def _key_guards(method, rule):
+        """What a key may never do, even on an allowed route: skip the already-sent checks, raise the
+        daily limit, unlock a lead's send/tracking state, or delete leads that were contacted.
+        (The web app is unaffected: these run only for key requests.)"""
+        b = request.get_json(silent=True)
+        b = b if isinstance(b, dict) else {}
+        closed = schema.CLOSED_STAGES
+
+        if rule == "/api/leads/<int:lead_id>/send-email" and _truthy(b.get("force")):
+            return _key_error(400, "force_not_allowed", "API keys can't force a send.")
+
+        if rule == "/api/send-plan" and method == "POST" and (b.get("mode") or "once") == "daily":
+            try:
+                count = int(b.get("count"))
+            except (TypeError, ValueError):
+                return None                        # the route itself explains the bad number
+            settings = db.get_settings()
+            limit = int(settings["email_daily_limit"])
+            plans = outreach._plans(settings)
+            plans[str(b.get("campaign") or "")] = {"count": count, "active": True, "until_day": "9999-12-31"}
+            if outreach.daily_plan_total(plans, settings) > limit:
+                return _key_error(400, "limit_change_not_allowed",
+                                  f"A daily plan from an API key can't go above your daily limit ({limit}).")
+
+        lead_id = (request.view_args or {}).get("lead_id")
+        if rule == "/api/leads/<int:lead_id>" and method == "PATCH":
+            lead = db.get_lead(lead_id)
+            if lead is not None:
+                if "send_status" in b and b["send_status"] != lead["send_status"]:
+                    return _key_error(400, "field_locked", "API keys can't change a lead's send status.")
+                if "stage" in b and lead["stage"] in closed and b["stage"] not in closed:
+                    return _key_error(400, "field_locked",
+                                      f"API keys can't reopen a lead marked '{lead['stage']}'.")
+                if "do_not_contact" in b and lead["do_not_contact"] and not _truthy(b["do_not_contact"]):
+                    return _key_error(400, "field_locked", "API keys can't take a lead off the do-not-contact list.")
+
+        if rule == "/api/leads/<int:lead_id>" and method == "DELETE":
+            if db.emailed_lead_ids([lead_id]):
+                return _key_error(400, "delete_not_allowed", "API keys can't delete a lead that has been contacted.")
+
+        if rule == "/api/leads/bulk":
+            action, value = b.get("action"), b.get("value")
+            if action in ("delete", "set_stage", "set_dnc"):
+                ids = resolve_ids(b)
+                if action == "delete":
+                    n = len(db.emailed_lead_ids(ids))
+                    if n:
+                        return _key_error(400, "delete_not_allowed",
+                                          f"API keys can't delete contacted leads: {n} of the selected leads were "
+                                          "contacted, so nothing was deleted.")
+                if action == "set_stage" and value not in closed:
+                    n = db.leads_in_stages(ids, closed)
+                    if n:
+                        return _key_error(400, "field_locked",
+                                          f"API keys can't reopen closed leads: {n} of the selected leads are marked "
+                                          "replied, qualified, won, lost or dead, so nothing was changed.")
+                if action == "set_dnc" and not bool(value):
+                    return _key_error(400, "field_locked", "API keys can't take leads off the do-not-contact list.")
+
+        if rule == "/api/campaigns/<path:name>" and method == "DELETE" and \
+                request.args.get("delete_leads") in ("1", "true"):
+            n = len(db.emailed_lead_ids(db.campaign_lead_ids(request.view_args["name"])))
+            if n:
+                return _key_error(400, "delete_not_allowed",
+                                  f"API keys can't delete contacted leads: {n} leads in this campaign were contacted, "
+                                  "so nothing was deleted.")
+        return None
+
     @app.before_request
     def _guard():
+        if accounts.artemis_api_enabled():
+            auth = request.headers.get("Authorization", "")
+            if auth[:7].lower() == "bearer ":
+                return _key_request(auth[7:].strip())
         if (request.method not in _SAFE_METHODS and request.headers.get("X-Requested-With") != "fetch"
                 and not request.path.startswith("/u/")):
             return jsonify({"error": "Missing X-Requested-With header"}), 403
@@ -172,6 +346,14 @@ def create_app(start_threads=True):
         r.status_code = 429
         r.headers["Retry-After"] = str(int(wait) + 1)
         return r
+
+    @app.after_request
+    def _log_key_request(resp):
+        entry = getattr(g, "api_key_log", None)
+        if entry:      # ids, route pattern and status only: never bodies, query strings or message text
+            key_log.info("api_key=%s %s %s -> %s", entry["key"] if entry["key"] is not None else "invalid",
+                         entry["method"], entry["route"], resp.status_code)
+        return resp
 
     @app.after_request
     def _headers(resp):
@@ -225,7 +407,8 @@ def create_app(start_threads=True):
     def lead_filters(src):
         f = {k: src.get(k) for k in ("q", "campaign", "stage", "channel", "source", "trade",
                                      "send_status", "fit", "enriched", "drafted", "min_score", "dnc",
-                                     "has", "sent")
+                                     "has", "sent", "shortlist", "min_employees", "max_employees",
+                                     "min_revenue")
              if src.get(k) not in (None, "")}
         for flag in ("not_rejected", "hand", "open_stage", "reachable"):
             if src.get(flag) in ("1", "true", 1, True):
@@ -656,7 +839,36 @@ def create_app(start_threads=True):
 
     @app.route("/api/auth/me")
     def auth_me():
-        return jsonify(public_user(g.user))
+        out = public_user(g.user)
+        if accounts.artemis_api_enabled() and g.user["is_admin"]:
+            out["artemis_api"] = True          # only then does the page show the API keys card
+        return jsonify(out)
+
+    # ---------------------------------------------- API keys for Artemis (admin, browser session only)
+    def _keys_allowed():
+        if not accounts.artemis_api_enabled() or getattr(g, "api_key_id", None):
+            abort(404)
+        if not g.user["is_admin"]:
+            raise outreach.SendError("Only the admin can manage API keys.", 403)
+
+    @app.route("/api/keys", methods=["GET"])
+    def keys_list():
+        _keys_allowed()
+        return jsonify({"keys": accounts.list_api_keys(g.user["id"]), "totp": bool(g.user.get("totp"))})
+
+    @app.route("/api/keys", methods=["POST"])
+    def keys_create():
+        _keys_allowed()
+        b = body()
+        row, raw = accounts.create_api_key(g.user["id"], b.get("password"), b.get("code"), b.get("name"))
+        return jsonify({"key": row, "secret": raw})
+
+    @app.route("/api/keys/<int:key_id>/revoke", methods=["POST"])
+    def keys_revoke(key_id):
+        _keys_allowed()
+        b = body()
+        accounts.revoke_api_key(g.user["id"], key_id, b.get("password"), b.get("code"))
+        return jsonify({"ok": True})
 
     @app.route("/api/auth/password", methods=["POST"])
     def auth_password():
@@ -736,6 +948,7 @@ def create_app(start_threads=True):
     def inboxes_delete(iid):
         cur = [x for x in inboxes.extra() if x["id"] != iid]
         inboxes.save_all(ws_id(), cur)
+        db.drop_inbox_from_campaigns(iid)
         enter(accounts.get_user(g.user["id"]))
         return inboxes_view()
 
@@ -865,16 +1078,36 @@ def create_app(start_threads=True):
         mapping = {
             "set_stage": ("stage", value), "set_campaign": ("campaign", value or ""),
             "set_channel": ("channel", value), "set_dnc": ("do_not_contact", bool(value)),
+            "set_shortlist": ("shortlist", value),
         }
         if action not in mapping:
             raise ValueError("Unknown action")
         field, val = mapping[action]
-        if field in ("stage", "do_not_contact"):
+        if field in ("stage", "do_not_contact", "shortlist"):
             return jsonify({"affected": db.bulk_set(ids, field, val)})
         with db.batch():                          # campaign / channel need each lead's channel + score re-worked out
             for i in ids:
                 db.update_lead(i, {field: val})
         return jsonify({"affected": len(ids)})
+
+    @app.route("/api/leads/<int:lead_id>/meeting", methods=["POST"])
+    def lead_meeting(lead_id):
+        b = body()
+        lead = db.set_meeting(lead_id, b.get("status", ""), b.get("when"), b.get("note", ""))
+        if lead is None:
+            abort(404)
+        return jsonify({"lead": lead})
+
+    @app.route("/api/experiment")
+    def experiment():
+        """The A/B test scoreboard: ?campaigns=a,b (up to 4) &target=400 delivered each."""
+        names = list(dict.fromkeys(n.strip() for n in (request.args.get("campaigns") or "").split(",") if n.strip()))[:4]
+        target = whole_number(request.args.get("target"), 400, 10, 100000)
+        return jsonify({"rows": db.experiment_report(names, target), "target": target})
+
+    @app.route("/api/shortlists")
+    def shortlists():
+        return jsonify({"categories": db.shortlist_categories()})
 
     @app.route("/api/export.csv")
     def export_csv():
@@ -901,9 +1134,66 @@ def create_app(start_threads=True):
         summary.pop("ids", None)
         return jsonify(summary)
 
+    PLATFORM_NAMES = {"google_maps": "Google Maps", "apify_maps": "Google Maps via Apify", "yelp": "Yelp",
+                      "instagram": "Instagram"}
+
+    def scrape_many(b, platforms):
+        """The same search on several sources: one queued job per source, run one after another (scrape
+        jobs never run at once, so only one browser is open at a time). A source that can't run here --
+        Yelp outside its countries, Instagram without its login, Apify without a token or not in the plan
+        -- is skipped with the reason; it's an error only if none can run."""
+        started, skipped = [], []
+        runnable = []
+        for platform in platforms:
+            name = PLATFORM_NAMES[platform]
+            sub = dict(b, platform=platform)
+            if platform == "instagram":               # a hashtag is one word
+                sub["query"] = "; ".join(re.sub(r"[^\w]", "", q) for q in scraper.split_multi(b.get("query")))
+            try:
+                if platform == "apify_maps" and not config.env("APIFY_TOKEN"):
+                    raise ValueError("needs an Apify token (Settings > Connections)")
+                if platform == "instagram" and not (config.env("IG_USERNAME") and config.env("IG_PASSWORD")):
+                    raise ValueError("needs its login under Settings > Connections > Instagram scraping")
+                if platform in ("google_maps", "yelp", "instagram") and not browser_ready():
+                    raise ValueError("needs the scraping browser, which this server doesn't have")
+                pairs = scraper.plan_searches(sub)
+                if platform == "yelp" and not any(loc for _, loc in pairs):
+                    raise ValueError("needs a location")
+            except ValueError as e:
+                skipped.append(f"{name}: {e}")
+                continue
+            runnable.append((platform, sub, pairs))
+        if not runnable:
+            raise ValueError("None of the chosen sources can run: " + "; ".join(skipped))
+        for i, (platform, sub, pairs) in enumerate(runnable):
+            top = 5000 if platform == "apify_maps" else 200
+            try:
+                job_id = launch_scrape(platform, "; ".join(dict.fromkeys(q for q, _ in pairs)),
+                                       "; ".join(dict.fromkeys(loc for _, loc in pairs if loc)),
+                                       whole_number(b.get("max_results"), 30, 1, top), (b.get("campaign") or "").strip(),
+                                       bool(b.get("only_no_website")),
+                                       bool(b.get("then_pipeline")) and i == len(runnable) - 1,   # once, after the last
+                                       bool(b.get("contacts")) and platform == "apify_maps")
+            except plans.PlanLimit as e:
+                skipped.append(f"{PLATFORM_NAMES[platform]}: {e}")
+                continue
+            started.append({"platform": platform, "job_id": job_id, "searches": len(pairs)})
+        if not started:
+            raise plans.PlanLimit("; ".join(skipped))
+        return jsonify({"job_id": started[0]["job_id"], "jobs": started, "skipped": skipped,
+                        "searches": sum(j["searches"] for j in started)})
+
     @app.route("/api/scrape", methods=["POST"])
     def scrape_start():
         b = body()
+        many = b.get("platforms")
+        if isinstance(many, list):
+            chosen = list(dict.fromkeys(p for p in many if p in scraper.PLATFORMS))
+            if not chosen:
+                raise ValueError("Choose where to search")
+            if len(chosen) > 1:
+                return scrape_many(b, chosen)
+            b["platform"] = chosen[0]
         platform = b.get("platform")
         if platform not in scraper.PLATFORMS:
             raise ValueError("Choose a platform")
@@ -1160,15 +1450,19 @@ def create_app(start_threads=True):
         else:
             due = outreach.daily_send_due()
             if due:
-                job_id = jobs.start_job("send_bulk", due, outreach.run_send_bulk)
-                outreach.mark_plan_ran(due["plan_day"])
+                try:
+                    job_id = jobs.start_job("send_bulk", due, outreach.run_send_bulk)
+                    outreach.mark_plan_ran(due["plan_day"], due["campaign"])
+                except jobs.JobBusy:
+                    job_id = None             # a send is already running: the scheduler starts this one after it
         out["job_id"] = job_id
         out["email"] = outreach.email_status()
         return jsonify(out)
 
     @app.route("/api/send-plan", methods=["DELETE"])
     def send_plan_stop():
-        return jsonify({"plan": outreach.stop_send_plan()})
+        campaign = request.args.get("campaign")         # none: stop every daily plan
+        return jsonify({"plan": outreach.stop_send_plan(campaign)})
 
     @app.route("/api/check-replies", methods=["POST"])
     def check_replies():
@@ -1278,7 +1572,7 @@ def create_app(start_threads=True):
                     jobs.start_job("send_bulk", due, outreach.run_send_bulk)
                 except jobs.JobBusy:
                     return                    # a send is already running: try again next minute
-                outreach.mark_plan_ran(due["plan_day"])
+                outreach.mark_plan_ran(due["plan_day"], due["campaign"])
         jobs.start_scheduler(launch_scrape, account_tick)
 
     return app

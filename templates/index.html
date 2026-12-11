@@ -51,6 +51,13 @@
         <div class="card"><h2>Where leads are</h2><div id="dash-stages"></div></div>
         <div class="card"><h2>Today</h2><div id="dash-budgets"></div></div>
       </div>
+      <div class="card" id="ab-card" hidden>
+        <div class="card-head"><div><h2>Test: which campaign books more calls</h2>
+          <p class="hint" style="margin:0">Judged per delivered first email (sent minus bounced). Mark each call in the lead panel the moment it's booked.</p></div>
+          <div class="ab-pick"><select id="ab-a" aria-label="First campaign"></select><span class="muted">vs</span>
+            <select id="ab-b" aria-label="Second campaign"></select></div></div>
+        <div id="ab-body" class="ab-grid"></div>
+      </div>
       <div class="card"><h2>Campaigns</h2><div id="dash-campaigns"></div></div>
       <div class="card"><h2>Recent runs</h2><div data-jobs="" data-limit="5"></div></div>
     </section>
@@ -120,6 +127,10 @@
               <option value="yes">Rank businesses with no website higher</option>
               <option value="no">Don't score websites (not selling websites)</option></select></div>
         </div>
+        <div class="field" id="cs-inboxes-field" hidden><span class="label">Send from</span>
+          <div class="checks inline" id="cs-inboxes"></div>
+          <p class="hint">Tick the mailboxes this campaign's emails go out from, so one campaign's list can't hurt the other's
+             sender reputation. None ticked = any inbox (as before). Follow-ups always stay on the mailbox the first email used.</p></div>
         <div class="field"><label class="check"><input type="checkbox" id="cs-prio-on"> Use a different channel order for this campaign</label>
           <div id="cs-prio"></div></div>
         <div class="field"><label class="check"><input type="checkbox" id="cs-seq-on"> Use a different follow-up sequence for this campaign</label>
@@ -168,6 +179,15 @@
               </select></div>
             <div class="field"><label for="sc-max">Listings to check</label><input id="sc-max" type="number" min="1" max="200" value="30"></div>
           </div>
+          <div class="field" id="sc-also-field"><span class="label">Also search on</span>
+            <div class="checks inline" id="sc-also">
+              <label class="check" data-p="google_maps"><input type="checkbox" value="google_maps"> <span>Google Maps</span></label>
+              <label class="check" data-p="apify_maps"><input type="checkbox" value="apify_maps"> <span>Google Maps via Apify</span></label>
+              <label class="check" data-p="yelp"><input type="checkbox" value="yelp"> <span>Yelp</span></label>
+              <label class="check" data-p="instagram"><input type="checkbox" value="instagram"> <span>Instagram</span></label>
+            </div>
+            <p class="hint">Same search, run on each source one after another. Sources that can't run for this search
+               (for example Yelp outside its countries) are skipped and listed.</p></div>
           <div class="field"><label for="sc-query" id="sc-query-label">Search</label>
             <input id="sc-query" placeholder="dental clinic; orthodontist"></div>
           <div class="field"><label for="sc-location">Location</label>
@@ -211,6 +231,19 @@
         <input id="f-q" type="search" placeholder="Search name, email, phone, city, notes" aria-label="Search">
         <select id="f-campaign" aria-label="Campaign"><option value="">All campaigns</option></select>
         <select id="f-stage" aria-label="Stage"><option value="">Any stage</option></select>
+        <select id="f-shortlist" aria-label="Shortlist">
+          <option value="">Any shortlist</option><option value="hot">Hot leads</option>
+          <option value="warm">Warm leads</option><option value="cold">Cold leads</option>
+          <option value="__none__">Not shortlisted</option></select>
+        <select id="f-size" aria-label="Company size">
+          <option value="">Any company size</option><option value="1-10">1&ndash;10 staff</option>
+          <option value="5-50">5&ndash;50 staff</option><option value="20-">20+ staff</option>
+          <option value="20-200">20&ndash;200 staff</option><option value="51-200">51&ndash;200 staff</option>
+          <option value="200-">200+ staff</option></select>
+        <select id="f-revenue" aria-label="Annual revenue">
+          <option value="">Any revenue</option><option value="1000000">$1M+ revenue</option>
+          <option value="5000000">$5M+ revenue</option><option value="10000000">$10M+ revenue</option>
+          <option value="50000000">$50M+ revenue</option></select>
         <select id="f-fit" aria-label="Fit">
           <option value="">Any fit</option><option value="1">Fits</option>
           <option value="0">Rejected</option><option value="null">Not judged</option></select>
@@ -235,6 +268,9 @@
         <button class="btn small" data-bulk="enrich">Enrich</button>
         <button class="btn small" data-bulk="judge">Judge fit</button>
         <button class="btn small" data-bulk="draft">Draft messages</button>
+        <select id="bulk-shortlist" class="small" aria-label="Move to shortlist">
+          <option value="">Move to&hellip;</option><option value="hot">Hot leads</option><option value="warm">Warm leads</option>
+          <option value="cold">Cold leads</option><option value="none">Remove from shortlist</option></select>
         <select id="bulk-stage" class="small" aria-label="Set stage"><option value="">Set stage&hellip;</option></select>
         <button class="btn small" data-bulk="campaign">Set campaign</button>
         <button class="btn small" data-bulk="dnc">Do not contact</button>
@@ -245,7 +281,7 @@
           <thead><tr>
             <th class="chk"><input type="checkbox" id="sel-page" aria-label="Select this page"></th>
             <th>Business</th><th>Reach</th><th class="num">Score</th><th>Fit</th>
-            <th>Channel</th><th>Stage</th><th>Outreach</th>
+            <th>Channel</th><th>Stage</th><th>Shortlist</th><th>Outreach</th>
           </tr></thead>
           <tbody id="leads-body"></tbody>
         </table>
@@ -268,7 +304,20 @@
       </div>
       <div class="grid two">
         <div class="card">
-          <h2>1. Enrich</h2>
+          <h2>1. Judge fit</h2>
+          <p class="hint">An LLM reads your criteria and marks each lead Fits or Rejected. Anything it can't
+             judge stays blank and is retried next time.</p>
+          <p class="hint" id="ju-removal-note">Rejected leads are kept, not deleted &mdash; filter by Fit = Rejected to review them.</p>
+          <div class="field"><label for="ju-campaign">Leads</label>
+            <select id="ju-campaign"><option value="">All campaigns</option></select></div>
+          <div class="row">
+            <label class="check"><input type="checkbox" id="ju-force"> Re-judge already-judged leads</label>
+          </div>
+          <div class="row actions"><button class="btn primary" id="ju-go">Start judging</button></div>
+          <div data-jobs="judge" data-limit="3"></div>
+        </div>
+        <div class="card">
+          <h2>2. Enrich</h2>
           <p class="hint">Finds missing emails, socials, websites and owner names. Free sources first; web
              searches only for what's still missing.</p>
           <div class="field"><label for="en-campaign">Leads</label>
@@ -280,19 +329,6 @@
           <div class="row actions"><button class="btn primary" id="en-go">Start enriching</button>
             <span id="en-usage" class="muted"></span></div>
           <div data-jobs="enrich" data-limit="3"></div>
-        </div>
-        <div class="card">
-          <h2>2. Judge fit</h2>
-          <p class="hint">An LLM reads your criteria and marks each lead Fits or Rejected. Anything it can't
-             judge stays blank and is retried next time.</p>
-          <p class="hint" id="ju-removal-note">Rejected leads are kept, not deleted &mdash; filter by Fit = Rejected to review them.</p>
-          <div class="field"><label for="ju-campaign">Leads</label>
-            <select id="ju-campaign"><option value="">All campaigns</option></select></div>
-          <div class="row">
-            <label class="check"><input type="checkbox" id="ju-force"> Re-judge already-judged leads</label>
-          </div>
-          <div class="row actions"><button class="btn primary" id="ju-go">Start judging</button></div>
-          <div data-jobs="judge" data-limit="3"></div>
         </div>
       </div>
       <div class="card">
@@ -353,17 +389,6 @@
           <div data-jobs="send_bulk,followups" data-limit="2" data-quiet="1"></div>
         </div>
       </div>
-      <div class="card" id="pf-card">
-        <h2>What's working</h2>
-        <p class="hint">Of the leads you contacted: how many answered, were interested, bounced or opted out &mdash; by template,
-           channel and campaign. Each lead counts once, however many follow-ups it got.</p>
-        <div class="seg" id="pf-tabs" role="tablist">
-          <button class="btn small" data-pf="by_template" aria-pressed="true">Templates</button>
-          <button class="btn small" data-pf="by_channel">Channels</button>
-          <button class="btn small" data-pf="by_campaign">Campaigns</button>
-        </div>
-        <div id="pf-table" class="tablewrap"></div>
-      </div>
       <div class="card">
         <h2>Replies to answer <span class="count-badge" id="rp-n" hidden></span></h2>
         <p class="hint">People who wrote back. Open one to read the thread, then move it to Qualified, Won or Lost.</p>
@@ -385,6 +410,17 @@
         <h2>Follow up by hand <span class="count-badge" id="hfu-n" hidden></span></h2>
         <p class="hint">Messaged by hand, no reply recorded, and your follow-up delay has passed.</p>
         <div id="hfu-list"></div>
+      </div>
+      <div class="card" id="pf-card">
+        <h2>What's working</h2>
+        <p class="hint">Of the leads you contacted: how many answered, were interested, bounced or opted out &mdash; by template,
+           channel and campaign. Each lead counts once, however many follow-ups it got.</p>
+        <div class="seg" id="pf-tabs" role="tablist">
+          <button class="btn small" data-pf="by_template" aria-pressed="true">Templates</button>
+          <button class="btn small" data-pf="by_channel">Channels</button>
+          <button class="btn small" data-pf="by_campaign">Campaigns</button>
+        </div>
+        <div id="pf-table" class="tablewrap"></div>
       </div>
     </section>
 
@@ -523,6 +559,7 @@
           <div id="conn-unreadable" class="notice" hidden>Your saved keys couldn't be read &mdash; the server's secret key
             changed since you saved them. Enter them again below (your old copy is kept aside), or ask the server owner to restore the old key.</div>
           <div id="st-conn"></div>
+          <div class="save-foot"><button class="btn primary" type="button" data-click="#conn-save">Save connections</button></div>
         </div>
         <div class="card" id="ib-card">
           <div class="card-head"><div><h2>Sending inboxes <span class="count-badge" id="ib-n" hidden></span></h2>
@@ -613,6 +650,21 @@
           <div class="card" id="plan-card">
             <h2>Your plan <span class="chip info" id="plan-name"></span></h2>
             <div id="plan-usage"></div>
+          </div>
+          <div class="card" id="keys-card" hidden>
+            <h2>API keys</h2>
+            <p class="hint">A key lets your assistant (Artemis) work in Nexus Reach as you: find leads, write and send messages,
+               stop jobs. It can't open settings, connections, inboxes, the team, plans or these keys, and it can never skip
+               your daily limits or the do-not-contact list. Making or revoking a key needs your password and a two-step code.</p>
+            <div id="keys-list"></div>
+            <div id="keys-new" class="notice" hidden></div>
+            <div class="row">
+              <div class="field"><label for="keys-name">Name</label><input id="keys-name" placeholder="Artemis" maxlength="60"></div>
+              <div class="field"><label for="keys-pw">Your password</label><input id="keys-pw" type="password" autocomplete="current-password"></div>
+              <div class="field"><label for="keys-code">Two-step code</label><input id="keys-code" inputmode="numeric" maxlength="8" placeholder="123456" autocomplete="one-time-code"></div>
+            </div>
+            <button class="btn" id="keys-create" type="button">Create key</button>
+            <p class="hint" id="keys-need-2fa" hidden>Turn on two-step sign-in above first; API keys need it.</p>
           </div>
         </div>
         <div class="card" id="team-card">

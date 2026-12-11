@@ -9,10 +9,11 @@ Providers: groq | openai | gemini, all called over plain HTTPS (no SDKs).
   LLM_PROVIDER_FILTER     override for fit judging
   GROQ_API_KEY / GROQ_MODEL        (default model: openai/gpt-oss-20b)
   OPENAI_API_KEY / OPENAI_MODEL    (default model: gpt-4o-mini)
-  GEMINI_API_KEY / GEMINI_MODEL    (default model: gemini-2.5-flash)
+  GEMINI_API_KEY / GEMINI_MODEL    (default model: gemini-3.5-flash-lite)
 
-Model names change often -- if a provider starts returning 404, set the
-*_MODEL variable; no code change needed.
+Model names change often. Gemini retires models without notice: when it answers 404 "no longer
+available", the app switches to the model Google names in that answer (or the newest Flash model
+the key can use) and remembers it until the server restarts. Setting *_MODEL still overrides.
 """
 import json
 import re
@@ -25,7 +26,7 @@ import config
 DEFAULT_MODELS = {
     "groq": "openai/gpt-oss-20b",
     "openai": "gpt-4o-mini",
-    "gemini": "gemini-2.5-flash",
+    "gemini": "gemini-3.5-flash-lite",
 }
 KEY_VARS = {"groq": "GROQ_API_KEY", "openai": "OPENAI_API_KEY", "gemini": "GEMINI_API_KEY"}
 
@@ -39,8 +40,55 @@ def provider_for(task):
     return p.strip().lower()
 
 
+_gemini_swaps = {}          # retired model -> the model used instead (this server run only)
+
+
 def model_for(provider):
-    return config.env(f"{provider.upper()}_MODEL") or DEFAULT_MODELS.get(provider, "")
+    model = config.env(f"{provider.upper()}_MODEL") or DEFAULT_MODELS.get(provider, "")
+    if provider == "gemini":
+        model = _gemini_swaps.get(model, model)
+    return model
+
+
+_GEMINI_SKIP = ("preview", "exp", "image", "tts", "live", "embed", "audio", "vision", "aqa", "learnlm", "thinking")
+
+
+def _gemini_replacement(retired, error_text, key):
+    """A model to use instead of one Gemini says is gone: the one its error message recommends, or
+    else the newest Flash(-Lite) model this key can call. None if nothing usable is found."""
+    for name in re.findall(r"models/([A-Za-z0-9._-]+)", error_text or ""):
+        name = name.rstrip(".")
+        if name and name != retired:
+            return name
+    try:
+        r = requests.get("https://generativelanguage.googleapis.com/v1beta/models",
+                         headers={"x-goog-api-key": key}, params={"pageSize": 200}, timeout=20)
+        models = r.json().get("models", []) if r.status_code == 200 else []
+    except (requests.RequestException, ValueError):
+        return None
+
+    def version(name):
+        m = re.search(r"gemini-(\d+(?:\.\d+)?)", name)
+        return float(m.group(1)) if m else 0.0
+
+    usable = []
+    for m in models:
+        name = str(m.get("name", "")).split("/")[-1]
+        if ("generateContent" not in (m.get("supportedGenerationMethods") or []) or not name.startswith("gemini-")
+                or "flash" not in name or name == retired or any(w in name for w in _GEMINI_SKIP)):
+            continue
+        usable.append((version(name), "lite" in name, name))
+    if not usable:
+        return None
+    usable.sort(key=lambda t: (t[0], t[1]), reverse=True)       # newest first; Lite (cheaper, higher free limits) wins a tie
+    return usable[0][2]
+
+
+def _gemini_gone(resp):
+    if resp.status_code != 404:
+        return False
+    t = (resp.text or "").lower()
+    return "no longer available" in t or "not found" in t or "is not supported" in t
 
 
 def is_configured(task="draft"):
@@ -81,6 +129,16 @@ def complete(prompt, task="draft", system=None, max_tokens=700, temperature=0.7,
                     f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
                     headers={"x-goog-api-key": key}, json=body, timeout=timeout,
                 )
+                if _gemini_gone(resp):
+                    swap = _gemini_replacement(model, resp.text, key)
+                    if swap:
+                        resp = requests.post(
+                            f"https://generativelanguage.googleapis.com/v1beta/models/{swap}:generateContent",
+                            headers={"x-goog-api-key": key}, json=body, timeout=timeout,
+                        )
+                        if resp.status_code < 400:
+                            _gemini_swaps[model] = swap
+                            model = swap
             else:
                 url = ("https://api.groq.com/openai/v1/chat/completions" if provider == "groq"
                        else "https://api.openai.com/v1/chat/completions")

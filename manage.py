@@ -86,6 +86,7 @@ def main(argv):
         with accounts._conn() as c:
             c.execute("UPDATE users SET password_hash = ? WHERE id = ?",
                       (generate_password_hash(_ask_password(argv[2]), method=accounts.PW_METHOD), row["id"]))
+            accounts._revoke_all_keys(c, row["id"], "password reset")
         print("Password changed. Any browser they were signed in on is now signed out.")
     elif cmd == "make-admin" and len(argv) > 2:
         row = _find(argv[2])

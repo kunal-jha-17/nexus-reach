@@ -81,13 +81,15 @@ def batch():
 
 def bulk_set(ids, column, value):
     """Set one simple column (stage / do_not_contact) on many leads with a single statement per chunk."""
-    if column not in ("stage", "do_not_contact"):
+    if column not in ("stage", "do_not_contact", "shortlist"):
         raise ValueError("Unsupported bulk column")
     if column == "stage" and value not in schema.STAGES:
         raise ValueError(f"invalid stage '{value}'")
     value = schema.to_bool_int(value) if column == "do_not_contact" else value
     now, n = schema.now_iso(), 0
     with get_conn() as conn:
+        if column == "shortlist":
+            value = _same_spelling(conn, schema.clean_shortlist(value))
         for i in range(0, len(ids), 500):
             chunk = list(ids[i:i + 500])
             n += conn.execute(
@@ -150,6 +152,13 @@ CREATE TABLE IF NOT EXISTS leads (
     phone_kind TEXT DEFAULT '',
     reply_category TEXT DEFAULT '',
     email_check TEXT DEFAULT '',
+    shortlist TEXT DEFAULT '',
+    contact_title TEXT DEFAULT '',
+    employee_count INTEGER,
+    annual_revenue INTEGER,
+    certifications TEXT DEFAULT '',
+    meeting_status TEXT DEFAULT '',
+    meeting_at TEXT,
     created_at TEXT,
     updated_at TEXT
 );
@@ -240,12 +249,16 @@ def _migrate(conn):
         "campaigns": {"description": "TEXT DEFAULT ''", "status": "TEXT DEFAULT 'active'",
                       "business_info": "TEXT DEFAULT ''", "templates": "TEXT DEFAULT ''",
                       "channel_priority": "TEXT DEFAULT ''", "country_code": "TEXT DEFAULT ''",
-                      "score_no_website": "TEXT DEFAULT ''", "followup_steps": "TEXT DEFAULT ''"},
+                      "score_no_website": "TEXT DEFAULT ''", "followup_steps": "TEXT DEFAULT ''",
+                      "inbox_ids": "TEXT DEFAULT ''"},
         "jobs": {"campaign": "TEXT DEFAULT ''"},
         "schedules": {"only_no_website": "INTEGER DEFAULT 0"},
         "leads": {"place_id": "TEXT DEFAULT ''", "rating": "REAL", "opening_hours": "TEXT DEFAULT ''",
                   "country": "TEXT DEFAULT ''", "phone_kind": "TEXT DEFAULT ''",
-                  "reply_category": "TEXT DEFAULT ''", "email_check": "TEXT DEFAULT ''"},
+                  "reply_category": "TEXT DEFAULT ''", "email_check": "TEXT DEFAULT ''",
+                  "shortlist": "TEXT DEFAULT ''", "contact_title": "TEXT DEFAULT ''",
+                  "employee_count": "INTEGER", "annual_revenue": "INTEGER", "certifications": "TEXT DEFAULT ''",
+                  "meeting_status": "TEXT DEFAULT ''", "meeting_at": "TEXT"},
     }.items():
         have = _columns(conn, table)
         added = []
@@ -321,6 +334,7 @@ DEFAULT_SETTINGS = {
     "max_bounce_rate": 5,
     "followup_steps": [],
     "inbox_state": {},
+    "send_plans": {},                # daily plans, one per campaign ("" = all campaigns): {campaign: plan}
     "send_plan": {},                 # a repeating send: {count, days, campaign, only_fit, start_day, until_day, last_day, active}               # extra inboxes: {id: {"started_at": ..., "imap_state": {...}}}            # [{days, body}] -- a sequence; empty = one message, max_followups times            # % of recent emails bouncing at which sending pauses (0 = never)
     "exact_templates": False,        # draft by filling in the template's blanks, with no AI rewriting
     "followup_template": "",         # fixed follow-up text (placeholders allowed); blank = the AI writes one
@@ -372,7 +386,8 @@ LIFECYCLE_WRITABLE = {
     "campaign", "source", "stage", "send_status", "message", "template_used",
     "sent_at", "last_sent_at", "follow_up_count", "email_message_id",
     "do_not_contact", "dnc_reason", "fit", "fit_confidence", "fit_reason",
-    "enrichment_notes", "enriched_at", "judged_at", "last_query", "reply_category", "email_check",
+    "enrichment_notes", "enriched_at", "judged_at", "last_query", "reply_category", "email_check", "shortlist",
+    "meeting_status", "meeting_at",
 }
 
 
@@ -632,6 +647,8 @@ def update_lead(lead_id, fields):
 
         if "stage" in f and f["stage"] not in schema.STAGES:
             raise ValueError(f"invalid stage '{f['stage']}'")
+        if "shortlist" in f:
+            f["shortlist"] = _same_spelling(conn, schema.clean_shortlist(f["shortlist"]))
         if "send_status" in f and f["send_status"] not in schema.SEND_STATUSES:
             raise ValueError(f"invalid send_status '{f['send_status']}'")
         if "phone" in f:
@@ -664,6 +681,64 @@ def update_lead(lead_id, fields):
                 extra[k] = v
         _write_data(conn, lead_id, merged, extra)
         return _d(conn.execute("SELECT * FROM leads WHERE id = ?", (lead_id,)).fetchone())
+
+
+SEND_EVENT_KINDS = ("email_sent", "followup_sent", "manual_sent", "manual_followup")
+
+
+def _same_spelling(conn, name):
+    """'vip' joins an existing 'VIP' category instead of starting a second one."""
+    if not name or name in schema.SHORTLISTS:
+        return name
+    row = conn.execute("SELECT shortlist FROM leads WHERE shortlist = ? COLLATE NOCASE LIMIT 1", (name,)).fetchone()
+    return row[0] if row else name
+
+
+def shortlist_categories():
+    """Built-in categories first (even when empty), then the custom ones in use, with lead counts."""
+    with get_conn() as conn:
+        counts = {r[0]: r[1] for r in conn.execute(
+            "SELECT shortlist, COUNT(*) FROM leads WHERE shortlist != '' GROUP BY shortlist").fetchall()}
+    out = [{"name": k, "builtin": True, "count": counts.pop(k, 0)} for k in schema.SHORTLISTS]
+    out += [{"name": k, "builtin": False, "count": v} for k, v in sorted(counts.items(), key=lambda kv: kv[0].lower())]
+    return out
+
+
+def emailed_lead_ids(ids):
+    """The ids among `ids` of leads that have been contacted: send_status 'sent', sent_at or
+    last_sent_at set, or any send event recorded for them."""
+    ids = [int(i) for i in ids or []]
+    out = set()
+    with get_conn() as conn:
+        for start in range(0, len(ids), 500):
+            chunk = ids[start:start + 500]
+            q = ",".join("?" for _ in chunk)
+            for r in conn.execute(f"SELECT id FROM leads WHERE id IN ({q}) AND (send_status = 'sent' OR "
+                                  f"COALESCE(sent_at, '') != '' OR COALESCE(last_sent_at, '') != '')", chunk):
+                out.add(r[0])
+            k = ",".join("?" for _ in SEND_EVENT_KINDS)
+            for r in conn.execute(f"SELECT DISTINCT lead_id FROM events WHERE lead_id IN ({q}) AND kind IN ({k})",
+                                  (*chunk, *SEND_EVENT_KINDS)):
+                out.add(r[0])
+    return out
+
+
+def campaign_lead_ids(name):
+    with get_conn() as conn:
+        name = canonical_campaign(conn, name)
+        return [r[0] for r in conn.execute("SELECT id FROM leads WHERE campaign = ?", (name,)).fetchall()]
+
+
+def leads_in_stages(ids, stages):
+    ids = [int(i) for i in ids or []]
+    n = 0
+    with get_conn() as conn:
+        for start in range(0, len(ids), 500):
+            chunk = ids[start:start + 500]
+            q, k = ",".join("?" for _ in chunk), ",".join("?" for _ in stages)
+            n += conn.execute(f"SELECT COUNT(*) FROM leads WHERE id IN ({q}) AND stage IN ({k})",
+                              (*chunk, *stages)).fetchone()[0]
+    return n
 
 
 def delete_leads(ids):
@@ -716,8 +791,20 @@ def _where(f):
         params += [like] * 7
     if f.get("campaign") == "__none__":          # leads that aren't in any campaign
         clauses.append("campaign = ''")
-    for col in ("campaign", "stage", "channel", "source", "trade", "send_status"):
-        if f.get(col) and not (col == "campaign" and f[col] == "__none__"):
+    # company size and revenue: leads with no figure pass, so they aren't silently dropped
+    for key, col, op in (("min_employees", "employee_count", ">="), ("max_employees", "employee_count", "<="),
+                         ("min_revenue", "annual_revenue", ">=")):
+        if f.get(key) not in (None, ""):
+            try:
+                clauses.append(f"({col} IS NULL OR {col} {op} ?)")
+                params.append(int(float(f[key])))
+            except (TypeError, ValueError):
+                clauses.pop()
+                raise ValueError(f"{key} must be a number")
+    if f.get("shortlist") == "__none__":
+        clauses.append("shortlist = ''")
+    for col in ("campaign", "stage", "channel", "source", "trade", "send_status", "shortlist"):
+        if f.get(col) and not (f[col] == "__none__" and col in ("campaign", "shortlist")):
             clauses.append(f"{col} = ?")
             params.append(f[col])
     fit = f.get("fit")
@@ -927,6 +1014,35 @@ def suggest(field, q, limit=8, context=""):
 
 # -------------------------------------------------------------------- events
 
+def set_meeting(lead_id, status, when=None, note=""):
+    """Record a call with the lead: booked (with its time), held, no-show or cancelled ("" clears it).
+    Booked or held moves a new / contacted / replied lead to qualified, so the funnel stays right;
+    it never moves a lead backwards (won, lost and dead stay as they are)."""
+    status = str(status or "").strip().lower().replace("-", "_").replace(" ", "_")
+    if status not in schema.MEETING_STATUSES:
+        raise ValueError("Meeting status must be booked, held, no_show or cancelled")
+    lead = get_lead(lead_id)
+    if lead is None:
+        return None
+    fields = {"meeting_status": status}
+    if when not in (None, ""):
+        try:
+            t = datetime.fromisoformat(str(when).strip().replace("Z", "+00:00"))
+        except ValueError:
+            raise ValueError("Give the call time as a date and time, e.g. 2026-12-15T10:30")
+        if t.tzinfo is None:                       # typed in the page: the account's own time zone
+            t = t.replace(tzinfo=local_zone())
+        fields["meeting_at"] = t.isoformat(timespec="minutes")
+    elif status == "":
+        fields["meeting_at"] = None
+    if status in ("booked", "held") and lead["stage"] in ("new", "contacted", "replied"):
+        fields["stage"] = "qualified"
+    update_lead(lead_id, fields)
+    add_event(lead_id, f"meeting_{status or 'cleared'}",
+              " ".join(x for x in (fields.get("meeting_at") or "", str(note or "")[:300]) if x))
+    return get_lead(lead_id)
+
+
 def add_event(lead_id, kind, detail=""):
     with get_conn() as conn:
         conn.execute(
@@ -1028,6 +1144,7 @@ def performance(campaign=""):
                        SUM(EXISTS(SELECT 1 FROM events e WHERE e.lead_id = l.id AND e.kind = 'bounced')) AS bounced,
                        SUM(EXISTS(SELECT 1 FROM events e WHERE e.lead_id = l.id AND e.kind = 'optout')) AS opted_out,
                        SUM(l.stage IN ('qualified', 'won')) AS qualified, SUM(l.stage = 'won') AS won,
+                       SUM(l.meeting_status IN ('booked', 'held')) AS booked, SUM(l.meeting_status = 'held') AS held,
                        SUM(l.follow_up_count > 0 AND EXISTS(SELECT 1 FROM events e WHERE e.lead_id = l.id AND e.kind = 'reply'
                            AND e.id > (SELECT MIN(f.id) FROM events f WHERE f.lead_id = l.id
                                        AND f.kind IN ('followup_sent', 'manual_followup')))) AS replied_after_followup
@@ -1046,6 +1163,52 @@ def performance(campaign=""):
     }
 
 
+def experiment_report(campaigns, target=400):
+    """Side-by-side numbers for an A/B test between campaigns, judged per DELIVERED first email
+    (sent minus bounced), with the pilot kit's stop / keep-going rules applied as a verdict."""
+    out = []
+    with get_conn() as conn:
+        for name in campaigns:
+            name = canonical_campaign(conn, name)
+            r = conn.execute("""
+                SELECT COUNT(*) AS contacted,
+                  SUM(EXISTS(SELECT 1 FROM events e WHERE e.lead_id = l.id AND e.kind = 'bounced')) AS bounced,
+                  SUM(EXISTS(SELECT 1 FROM events e WHERE e.lead_id = l.id AND e.kind = 'reply')) AS replied,
+                  SUM(l.reply_category IN ('interested', 'question')) AS positive,
+                  SUM(l.meeting_status IN ('booked', 'held')) AS booked,
+                  SUM(l.meeting_status = 'held') AS held
+                FROM leads l WHERE l.campaign = ? AND l.sent_at IS NOT NULL""", (name,)).fetchone()
+            d = {k: r[k] or 0 for k in r.keys()}
+            d["campaign"] = name
+            d["exists"] = bool(conn.execute("SELECT 1 FROM campaigns WHERE name = ?", (name,)).fetchone())
+            d["delivered"] = max(0, d["contacted"] - d["bounced"])
+            n = d["delivered"] or 1
+            d["bounce_rate"] = round(100 * d["bounced"] / (d["contacted"] or 1), 1)
+            d["reply_rate"] = round(100 * d["replied"] / n, 2)
+            d["positive_rate"] = round(100 * d["positive"] / n, 2)
+            d["booked_per_400"] = round(400 * d["booked"] / n, 1)
+            d["target"] = target
+            d["progress"] = min(100, round(100 * d["delivered"] / target)) if target else 100
+            d["verdict"] = experiment_verdict(d, target)
+            out.append(d)
+    return out
+
+
+def experiment_verdict(d, target=400):
+    """The kill rules from the pilot kit, applied automatically (checked in this order)."""
+    if d["contacted"] >= 40 and d["bounce_rate"] > 3:
+        return "stop: bounces over 3% -- clean the list"
+    if d["delivered"] >= 2 * target and d["booked"] < 2:
+        return f"stop this segment: {d['delivered']} delivered and under 2 calls booked"
+    if d["delivered"] < target:
+        return f"running: {d['delivered']} of {target} delivered"
+    if d["replied"] < target * 0.01:
+        return "fix deliverability: under 1% replies -- test inbox placement before changing copy"
+    if d["booked"] < 2:
+        return "change one thing (subject, offer or segment) and send another 400"
+    return "working: run the calls"
+
+
 # ----------------------------------------------------------------- campaigns
 # A campaign is a named push at one audience (e.g. "dallas-hvac"): its own leads,
 # its own dashboard, and optionally its own fit criteria, "about you" text,
@@ -1053,12 +1216,12 @@ def performance(campaign=""):
 # to the account-wide Settings.
 
 CAMPAIGN_FIELDS = ("description", "status", "criteria", "business_info", "templates", "channel_priority",
-                   "country_code", "score_no_website", "followup_steps")
+                   "country_code", "score_no_website", "followup_steps", "inbox_ids")
 
 
 def _campaign_row(r):
     d = dict(r)
-    for k in ("templates", "channel_priority", "followup_steps"):
+    for k in ("templates", "channel_priority", "followup_steps", "inbox_ids"):
         try:
             d[k] = json.loads(d[k]) if d.get(k) else None
         except ValueError:
@@ -1141,6 +1304,12 @@ def save_campaign(name, fields):
             elif k == "followup_steps":
                 v = clean_followup_steps(v)
                 v = json.dumps(v) if v else ""
+            elif k == "inbox_ids":
+                # which mailboxes this campaign sends from; empty = any inbox, exactly as before
+                import inboxes
+                known = {"main"} | {ib["id"] for ib in inboxes.extra()}
+                v = list(dict.fromkeys(str(x) for x in (v or []) if str(x) in known))
+                v = json.dumps(v) if v else ""
             elif k == "templates":
                 v = [t for t in (v or []) if (t.get("name") or "").strip() and (t.get("body") or "").strip()
                      and t.get("channel") in schema.CHANNELS]
@@ -1157,6 +1326,19 @@ def save_campaign(name, fields):
     if "country_code" in fields or "score_no_website" in fields:
         refresh_campaign_leads(name, reread_phones="country_code" in fields)
     return get_campaign(name)
+
+
+def drop_inbox_from_campaigns(inbox_id):
+    """An inbox was deleted: take it off every campaign that was pinned to it."""
+    with get_conn() as conn:
+        for r in conn.execute("SELECT name, inbox_ids FROM campaigns WHERE inbox_ids != ''").fetchall():
+            try:
+                ids = json.loads(r["inbox_ids"])
+            except ValueError:
+                continue
+            if inbox_id in ids:
+                ids = [x for x in ids if x != inbox_id]
+                conn.execute("UPDATE campaigns SET inbox_ids = ? WHERE name = ?", (json.dumps(ids) if ids else "", r["name"]))
 
 
 def clean_followup_steps(steps):
@@ -1329,6 +1511,9 @@ def campaign_dashboard(name):
             "by_channel": _group(conn, "channel", name), "by_trade": _group(conn, "trade", name),
             "by_city": _group(conn, "city", name, 6), "by_source": _group(conn, "source", name),
             "by_stage": _group(conn, "stage", name),
+            "shortlist": {r[0]: r[1] for r in conn.execute(
+                "SELECT shortlist, COUNT(*) FROM leads WHERE campaign = ? AND shortlist != '' GROUP BY shortlist",
+                (name,)).fetchall()},
         }
 
 

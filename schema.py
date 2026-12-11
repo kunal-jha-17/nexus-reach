@@ -22,6 +22,26 @@ import config
 # --------------------------------------------------------------- vocabularies
 
 STAGES = ["new", "contacted", "replied", "qualified", "won", "lost", "dead"]
+# Kunal's own shortlist on top of the pipeline stage: how promising a lead is. "" = not shortlisted.
+SHORTLISTS = ["hot", "warm", "cold"]          # built in; any other name is a custom category
+SHORTLIST_MAX = 40
+# A call with the lead, tracked next to the stage (stages stay as they are): "" = none.
+MEETING_STATUSES = ["", "booked", "held", "no_show", "cancelled"]
+
+
+def clean_shortlist(value):
+    """A shortlist name as stored: '' (none), a built-in in lower case, or a custom name as typed
+    (spaces tidied, at most 40 characters). Raises ValueError for names that can't be used."""
+    v = re.sub(r"\s+", " ", str(value or "")).strip()
+    if not v:
+        return ""
+    if v.lower() in SHORTLISTS:
+        return v.lower()
+    if len(v) > SHORTLIST_MAX:
+        raise ValueError(f"A shortlist name can be at most {SHORTLIST_MAX} characters")
+    if v.startswith("__") or any(ord(c) < 32 for c in v):
+        raise ValueError(f"invalid shortlist '{v}'")
+    return v
 # stages where we must not send anything further
 CLOSED_STAGES = ("replied", "qualified", "won", "lost", "dead")
 SEND_STATUSES = ["unsent", "sent", "failed"]
@@ -37,6 +57,7 @@ DATA_COLUMNS = [
     "instagram_url", "facebook_url", "linkedin_url", "yelp_url", "google_maps_url",
     "notes", "website_domain", "name_key",
     "place_id", "rating", "opening_hours", "country", "phone_kind",
+    "contact_title", "employee_count", "annual_revenue", "certifications",
 ]
 # Columns worked out from the others (never merged in from a second copy of a lead).
 DERIVED_COLUMNS = ("has_website", "website_domain", "name_key", "phone_kind")
@@ -46,18 +67,20 @@ EDITABLE_FIELDS = [
     "business_name", "contact_name", "trade", "category_raw", "address", "city", "state", "country",
     "phone", "email", "website", "instagram_url", "facebook_url", "linkedin_url",
     "yelp_url", "google_maps_url", "notes", "campaign", "stage", "message",
-    "send_status", "channel", "do_not_contact",
+    "send_status", "channel", "do_not_contact", "shortlist",
+    "contact_title", "employee_count", "annual_revenue", "certifications",
 ]
 
 # Column order for CSV export.
 EXPORT_COLUMNS = [
-    "id", "campaign", "source", "business_name", "contact_name", "trade", "category_raw",
+    "id", "campaign", "source", "business_name", "contact_name", "contact_title", "trade", "category_raw",
+    "employee_count", "annual_revenue", "certifications", "meeting_status", "meeting_at",
     "address", "city", "state", "country", "review_count", "rating", "opening_hours", "place_id",
     "phone", "email", "website", "has_website",
     "instagram_url", "facebook_url", "linkedin_url", "yelp_url", "google_maps_url",
     "score", "score_reasons", "fit", "fit_confidence", "fit_reason", "enrichment_notes",
     "channel", "stage", "send_status", "message", "template_used", "sent_at",
-    "follow_up_count", "do_not_contact", "notes", "created_at", "updated_at",
+    "follow_up_count", "do_not_contact", "shortlist", "notes", "created_at", "updated_at",
 ]
 
 
@@ -620,8 +643,25 @@ _TEXT_KEYS = [
     "business_name", "contact_name", "trade", "category_raw", "address", "city", "state",
     "phone", "phone_raw", "email", "website", "instagram_url", "facebook_url",
     "linkedin_url", "yelp_url", "google_maps_url", "notes",
-    "place_id", "opening_hours", "country",
+    "place_id", "opening_hours", "country", "contact_title", "certifications",
 ]
+
+
+def parse_int_loose(v):
+    """A count or an amount written any way: '1,200' -> 1200; '11-50' -> 50 (top of a range);
+    '51-200' -> 200; '$5.2M' / '5.2 million' -> 5200000; '1.5B' -> 1500000000; '' / 'n/a' -> None."""
+    if isinstance(v, bool):
+        return None
+    if isinstance(v, (int, float)):
+        return int(v) if v >= 0 else None
+    s = str(v or "").strip().lower().replace(",", "").replace("$", "").replace("usd", "")
+    if not s:
+        return None
+    m = re.findall(r"(\d+(?:\.\d+)?)\s*([kmb]?)", s)
+    if not m:
+        return None
+    num, unit = m[-1]                         # the top of a range
+    return int(float(num) * {"k": 1_000, "m": 1_000_000, "b": 1_000_000_000}.get(unit, 1))
 
 
 # What spreadsheets put in a cell that has nothing in it.
@@ -650,6 +690,8 @@ def normalize_lead(raw):
     ones (has_website, website_domain, name_key, city/state, trade)."""
     d = {k: clean_cell(k, raw.get(k)) for k in _TEXT_KEYS}
     d["review_count"] = _to_int(raw.get("review_count"))
+    d["employee_count"] = parse_int_loose(raw.get("employee_count"))
+    d["annual_revenue"] = parse_int_loose(raw.get("annual_revenue"))
 
     d["business_name"] = re.sub(r"\s+", " ", d["business_name"])
 
